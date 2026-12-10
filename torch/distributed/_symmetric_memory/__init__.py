@@ -2912,6 +2912,21 @@ def is_symm_mem_tensor(tensor: torch.Tensor) -> bool:
     return _SymmetricMemory.is_symm_mem_tensor(tensor)
 
 
+if torch.version.hip is not None:
+    # Backend selection is fixed once the symmetric input is allocated.
+    def _all_to_all_nd_backend(device: torch.device) -> str | None:
+        return get_backend(device)
+
+    # Dynamo imports this module while initializing its compile workers. Set
+    # the marker without importing Dynamo again through assume_constant_result.
+    _all_to_all_nd_backend._dynamo_marked_constant = True  # type: ignore[attr-defined]
+
+
+@torch.library.impl(lib, "_rocshmem_all_to_all_nd", "Meta")
+def _rocshmem_all_to_all_nd_meta(input, out, scatter_dim, gather_dim, group_name):
+    return None
+
+
 def all_to_all_nd(
     input: torch.Tensor,
     out: torch.Tensor,
@@ -2940,6 +2955,16 @@ def all_to_all_nd(
     ``out[:, j, :]``. ``out`` must be contiguous with shape ``[local_rows, G, cols]`` or
     ``[local_rows, G * cols]`` (flattened gather and inner dims).
 
+    On ROCm with the ``NVSHMEM`` symmetric memory backend, the exchange uses
+    rocSHMEM and requires a single-node subgroup with direct GPU peer access.
+    The existing rocSHMEM symmetric input allocation lifecycle is collective
+    over the default group, but the exchange itself involves only ``group``.
+    Warm up the exchange before capturing it in a CUDA graph.
+    With ``ROCSHMEM_SDMA_ENABLED=1`` on an SDMA-enabled build, strided remote
+    reads use the scalar rocSHMEM byte threshold. Contiguous peer tiles can
+    instead be transferred as a single GET or, for eligible paired symmetric
+    buffers, a PUT. The runtime still chooses the transfer engine.
+
     Args:
         input (Tensor): For ``(scatter_dim=1, gather_dim=0)``, 2-D ``[rows, G*local_cols]`` or
             3-D ``[rows, G, local_cols]`` in symmetric memory (innermost dimension contiguous).
@@ -2951,9 +2976,16 @@ def all_to_all_nd(
             concatenated in ``out``.
         group (str): The name of the ``ProcessGroup`` to perform the operation on.
     """
-    backend = get_backend(input.device)
+    if torch.version.hip is not None:
+        backend = _all_to_all_nd_backend(input.device)
+    else:
+        backend = get_backend(input.device)
     if backend == "NCCL":
         torch.ops.symm_mem.nccl_all_to_all_nd(
+            input, out, scatter_dim, gather_dim, group
+        )
+    elif torch.version.hip is not None and backend == "NVSHMEM":
+        torch.ops.symm_mem._rocshmem_all_to_all_nd(
             input, out, scatter_dim, gather_dim, group
         )
     else:

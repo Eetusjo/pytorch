@@ -20,12 +20,24 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <array>
+#include <string>
+#include <cstdint>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <vector>
 #include <ATen/ceil_div.h>
 #include <ATen/hip/HIPContext.h>
+#include <ATen/ops/empty_like.h>
 #include <c10/hip/HIPGuard.h>
+#include <c10/util/ScopeExit.h>
+#include <c10/util/env.h>
 
+#include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
+#include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
+#include <torch/csrc/distributed/c10d/symm_mem/GroupStreamGuard.hpp>
+#include <torch/csrc/distributed/c10d/symm_mem/NVSHMEMSymmetricMemoryKernels.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/env.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nvshmem_extension.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nvshmem_team_manager.hpp>
@@ -215,6 +227,634 @@ at::Tensor nvshmem_all_to_all(
   rocshmem_alltoallmem_on_stream(team, output_ptr, input_ptr, bytes_per_rank, stream);
   return out;
 }
+
+namespace {
+
+namespace symm = c10d::symmetric_memory;
+using GroupPad = c10::intrusive_ptr<symm::SymmetricMemory>;
+
+constexpr int kNDHandshakeMaxPeers = 4;
+constexpr size_t kNDNoOutput = static_cast<size_t>(-1);
+
+constexpr uint8_t kNDDirectAccess = 1 << 0;
+constexpr uint8_t kNDPaired = 1 << 1;
+
+struct NDPackedDescriptor {
+  size_t src_offset;
+  size_t src_stride;
+  size_t out_offset = kNDNoOutput;
+  size_t tile_bytes;
+};
+
+#if defined(USE_SDMA)
+bool use_sdma_nd_get() {
+  static const bool enabled =
+      c10::utils::get_env("ROCSHMEM_SDMA_ENABLED") == "1";
+  return enabled;
+}
+
+bool nd_has_ipc_handshake() {
+#if defined(USE_IPC)
+#if !defined(USE_GDA) && !defined(USE_RO)
+  return true;
+#elif defined(ROCSHMEM_VENDOR_MAJOR_VERSION) && \
+    (ROCSHMEM_VENDOR_MAJOR_VERSION > 3 ||       \
+     (ROCSHMEM_VENDOR_MAJOR_VERSION == 3 && ROCSHMEM_VENDOR_MINOR_VERSION >= 9))
+  return rocshmem_query_backend_type() == BackendType::IPC_BACKEND;
+#endif
+#endif
+  return false;
+}
+#endif
+
+// The paired exchange runs one blocking transfer per peer pair between two
+// signal handshakes, so it is limited to small directly accessible groups.
+bool nd_paired_supported(int peers) {
+#if defined(USE_SDMA)
+  return peers <= kNDHandshakeMaxPeers && use_sdma_nd_get() &&
+      nd_has_ipc_handshake();
+#else
+  (void)peers;
+  return false;
+#endif
+}
+
+struct RocshmemGroupPad {
+  GroupPad pad;
+  bool paired = false;
+};
+
+struct RocshmemGroupPads {
+  std::mutex mutex;
+  std::map<std::pair<std::string, c10::DeviceIndex>, RocshmemGroupPad> pads;
+};
+
+RocshmemGroupPads& rocshmem_group_pads() {
+  static RocshmemGroupPads state;
+  return state;
+}
+
+// Called with GroupStreamGuard held. Use a group-private IPC pad: rocSHMEM
+// teams and heap allocation require world participation, while the input's
+// own pad can be shared by different groups and user kernels.
+RocshmemGroupPad rocshmem_group_pad(
+    const std::string& group_name,
+    const c10::intrusive_ptr<c10d::ProcessGroup>& group,
+    c10::DeviceIndex device,
+    hipStream_t stream,
+    bool direct_access) {
+  auto& state = rocshmem_group_pads();
+  const auto key = std::make_pair(group_name, device);
+  {
+    std::lock_guard lock(state.mutex);
+    if (auto it = state.pads.find(key); it != state.pads.end()) {
+      return it->second;
+    }
+  }
+
+  hipStreamCaptureStatus capture;
+  C10_CUDA_CHECK(hipStreamIsCapturing(stream, &capture));
+  TORCH_CHECK(
+      capture == hipStreamCaptureStatusNone,
+      "rocSHMEM subgroup synchronization must be warmed up before graph capture");
+  static symm::StoreExchange exchange("RocshmemGroupPad");
+  const int peers = group->getSize();
+  // Agree on the schedule in the existing subgroup-only warmup.
+  const auto options = exchange.all_gather<uint8_t>(
+      group->getStore(),
+      group->getRank(),
+      peers,
+      (direct_access ? kNDDirectAccess : 0) |
+          (nd_paired_supported(peers) ? kNDPaired : 0));
+  TORCH_CHECK(
+      std::all_of(options.begin(), options.end(), [](uint8_t v) {
+        return v & kNDDirectAccess;
+      }),
+      "rocSHMEM collectives require a subgroup with direct GPU peer access");
+  const bool paired = std::all_of(
+      options.begin(), options.end(), [](uint8_t v) { return v & kNDPaired; });
+  auto allocator = symm::get_allocator_by_name("CUDA");
+  const size_t pad_bytes = paired ? peers * sizeof(NDPackedDescriptor) : 1;
+  auto* ptr = allocator->alloc(pad_bytes, device, group_name);
+  auto free = c10::make_scope_exit([&] { allocator->free(ptr); });
+  auto pad = allocator->rendezvous(ptr, group_name);
+  TORCH_INTERNAL_ASSERT(pad != nullptr);
+  std::lock_guard lock(state.mutex);
+  return state.pads
+      .emplace(key, RocshmemGroupPad{std::move(pad), paired})
+      .first->second;
+}
+
+void release_rocshmem_group_pads(const std::string& group_name) {
+  auto& state = rocshmem_group_pads();
+  std::vector<GroupPad> retired;
+  {
+    std::lock_guard lock(state.mutex);
+    for (auto it = state.pads.begin(); it != state.pads.end();) {
+      if (it->first.first == group_name) {
+        retired.push_back(std::move(it->second.pad));
+        it = state.pads.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  // The IPC handles synchronize local device work before unmapping.
+}
+
+// The private pad publishes the local source and protects it from reuse
+// until all peer reads complete.
+class RocshmemGroupExchange {
+ public:
+  RocshmemGroupExchange(
+      const std::string& group_name,
+      const c10::intrusive_ptr<c10d::ProcessGroup>& group,
+      c10::DeviceIndex device,
+      hipStream_t stream,
+      bool direct_access)
+      : guard_(group_name),
+        group_pad_(group->getSize() > 1
+                       ? rocshmem_group_pad(
+                             group_name, group, device, stream, direct_access)
+                       : RocshmemGroupPad{}) {}
+
+  void barrier() const {
+    const auto& pad = group_pad_.pad;
+    if (pad) {
+      symm::launch_barrier_kernel(
+          reinterpret_cast<uint32_t**>(pad->get_signal_pad_ptrs_dev()),
+          /*channel=*/0,
+          pad->get_rank(),
+          pad->get_world_size(),
+          /*timeout_ms=*/0);
+    }
+  }
+
+#if defined(USE_SDMA)
+  uint32_t** handshake_pads() const {
+    const auto& pad = group_pad_.pad;
+    TORCH_INTERNAL_ASSERT(pad);
+    symm::check_channel(
+        /*channel=*/0, pad->get_world_size(), symm::get_signal_pad_size());
+    return reinterpret_cast<uint32_t**>(pad->get_signal_pad_ptrs_dev());
+  }
+
+  bool paired() const {
+    return group_pad_.paired;
+  }
+
+  void** descriptor_pads() const {
+    return group_pad_.pad->get_buffer_ptrs_dev();
+  }
+#endif
+
+ private:
+  symm::GroupStreamGuard guard_;
+  RocshmemGroupPad group_pad_;
+};
+
+struct StridedGet {
+  size_t rows;
+  size_t row_bytes;
+  size_t src_row_stride;
+  size_t dst_row_stride;
+  size_t dst_peer_stride;
+};
+
+__global__ void rocshmem_strided_get(
+    char* out,
+    const char* src,
+    const int* group_to_pe,
+    int rank,
+    StridedGet layout) {
+  const auto peer = (rank + blockIdx.x) % gridDim.x;
+  const auto pe = group_to_pe[peer];
+  auto* dst = out + peer * layout.dst_peer_stride;
+  for (size_t row = blockIdx.y; row < layout.rows; row += gridDim.y) {
+    rocshmem_getmem_nbi_wg(
+        dst + row * layout.dst_row_stride,
+        src + row * layout.src_row_stride,
+        layout.row_bytes,
+        pe);
+  }
+  rocshmem_quiet();
+}
+
+#if defined(USE_SDMA)
+constexpr int kNDGetThreads = 256;
+constexpr int kNDSelfBlocks = 128;
+constexpr int kNDStridedBlocksPerPeer = 4;
+constexpr size_t kNDGetBatchRows = 32;
+static_assert(
+    (kNDHandshakeMaxPeers - 1) * C10_WARP_SIZE_UPPER_BOUND <= kNDGetThreads);
+
+__device__ void copy_nd_local_bytes(
+    char* dst,
+    const char* src,
+    size_t bytes,
+    size_t lane,
+    size_t lanes) {
+  constexpr auto align = alignof(uint4);
+  const auto dst_addr = reinterpret_cast<uintptr_t>(dst);
+  const auto src_addr = reinterpret_cast<uintptr_t>(src);
+  if ((dst_addr ^ src_addr) % align == 0) {
+    const auto head = (align - dst_addr % align) % align;
+    if (head >= bytes) {
+      for (size_t i = lane; i < bytes; i += lanes) {
+        dst[i] = src[i];
+      }
+      return;
+    }
+    for (size_t i = lane; i < head; i += lanes) {
+      dst[i] = src[i];
+    }
+    dst += head;
+    src += head;
+    bytes -= head;
+    auto* dst_vec = reinterpret_cast<uint4*>(dst);
+    const auto* src_vec = reinterpret_cast<const uint4*>(src);
+    for (size_t i = lane; i < bytes / sizeof(uint4); i += lanes) {
+      dst_vec[i] = src_vec[i];
+    }
+    const auto vector_bytes = bytes - bytes % sizeof(uint4);
+    dst += vector_bytes;
+    src += vector_bytes;
+    bytes -= vector_bytes;
+  }
+  for (size_t i = lane; i < bytes; i += lanes) {
+    dst[i] = src[i];
+  }
+}
+
+__host__ __device__ bool nd_tiles_fit(
+    size_t offset,
+    size_t stride,
+    size_t bytes,
+    int peers,
+    size_t capacity) {
+  return peers > 1 && offset <= capacity && bytes <= capacity - offset &&
+      stride <= (capacity - offset - bytes) / (peers - 1);
+}
+
+bool nd_ranges_disjoint(uintptr_t a, size_t a_bytes, uintptr_t b, size_t b_bytes) {
+  return a <= b ? b - a >= a_bytes : a - b >= b_bytes;
+}
+
+// One side of the paired exchange's ready or retire handshake. A kernel that
+// calls a rocSHMEM device transfer function needs about 100 vector registers:
+// it cannot start beside an attention or GEMM kernel and slows them while it
+// is resident. The kernels that wait for peers therefore make no such call.
+__global__ void rocshmem_packed_nd_handshake(
+    uint32_t** signal_pads,
+    int rank,
+    int peers,
+    void** descriptors,
+    NDPackedDescriptor local,
+    bool publish_descriptor) {
+  // Keep each pair's blocking progress on a distinct wave.
+  const int wave_size = WARP_SIZE;
+  const int wave = threadIdx.x / wave_size;
+  if (threadIdx.x % wave_size != 0 || wave >= peers - 1) {
+    return;
+  }
+  const int peer = (rank + 1 + wave) % peers;
+  if (publish_descriptor) {
+    static_cast<NDPackedDescriptor*>(descriptors[rank])[peer] = local;
+  }
+  symm::put_signal<std::memory_order_release>(signal_pads[peer] + rank);
+  symm::wait_signal<std::memory_order_acquire>(signal_pads[rank] + peer);
+}
+
+// Runs between a ready and a retire handshake on the same stream. READY
+// publishes both descriptors of a pair; RETIRE makes an incoming PUT visible
+// locally and keeps the source and descriptor from being reused while a peer
+// still reads them.
+__global__ void rocshmem_packed_nd_exchange(
+    char* out,
+    const char* src,
+    const int* group_to_pe,
+    int rank,
+    int peers,
+    size_t bytes,
+    size_t dst_peer_stride,
+    char* allocation_base,
+    size_t allocation_bytes,
+    void** descriptors,
+    NDPackedDescriptor local) {
+  if (blockIdx.x != 0) {
+    // Self CTAs never wait for the control CTA, or vice versa.
+    copy_nd_local_bytes(
+        out + rank * dst_peer_stride,
+        src,
+        bytes,
+        (blockIdx.x - 1) * static_cast<size_t>(blockDim.x) + threadIdx.x,
+        (gridDim.x - 1) * static_cast<size_t>(blockDim.x));
+    return;
+  }
+
+  const int wave_size = WARP_SIZE;
+  const int wave = threadIdx.x / wave_size;
+  if (threadIdx.x % wave_size != 0 || wave >= peers - 1) {
+    return;
+  }
+  const int peer = (rank + 1 + wave) % peers;
+  const int pe = group_to_pe[peer];
+  const auto remote =
+      static_cast<const NDPackedDescriptor*>(descriptors[peer])[rank];
+  CUDA_KERNEL_ASSERT(remote.tile_bytes == bytes);
+  // Blocking scalar RMA returns after draining its queue (or completing the
+  // inline copy). A pair PUTs only when both outputs are symmetric.
+  if (local.out_offset != kNDNoOutput && remote.out_offset != kNDNoOutput) {
+    CUDA_KERNEL_ASSERT(
+        nd_tiles_fit(remote.out_offset, bytes, bytes, peers, allocation_bytes));
+    rocshmem_putmem(
+        allocation_base + remote.out_offset + rank * bytes,
+        allocation_base + local.src_offset + peer * local.src_stride,
+        bytes,
+        pe);
+  } else {
+    CUDA_KERNEL_ASSERT(nd_tiles_fit(
+        remote.src_offset, remote.src_stride, bytes, peers, allocation_bytes));
+    rocshmem_getmem(
+        out + peer * dst_peer_stride,
+        allocation_base + remote.src_offset + rank * remote.src_stride,
+        bytes,
+        pe);
+  }
+}
+
+template <bool Linear>
+__global__ void rocshmem_sdma_nd_get(
+    char* out,
+    const char* src,
+    const int* group_to_pe,
+    int rank,
+    int peers,
+    StridedGet layout,
+    int blocks_per_remote) {
+  const unsigned int remote_blocks = (peers - 1) * blocks_per_remote;
+  if (blockIdx.x >= remote_blocks) {
+    auto* dst = out + rank * layout.dst_peer_stride;
+    const size_t block = blockIdx.x - remote_blocks;
+    const size_t blocks = gridDim.x - remote_blocks;
+    if constexpr (Linear) {
+      copy_nd_local_bytes(
+          dst,
+          src,
+          layout.rows * layout.row_bytes,
+          block * blockDim.x + threadIdx.x,
+          blocks * blockDim.x);
+    } else {
+      for (size_t row = block; row < layout.rows; row += blocks) {
+        copy_nd_local_bytes(
+            dst + row * layout.dst_row_stride,
+            src + row * layout.src_row_stride,
+            layout.row_bytes,
+            threadIdx.x,
+            blockDim.x);
+      }
+    }
+    return;
+  }
+
+  const int peer = (rank + 1 + blockIdx.x / blocks_per_remote) % peers;
+  auto* dst = out + peer * layout.dst_peer_stride;
+  if constexpr (Linear) {
+    if (threadIdx.x == 0) {
+      rocshmem_getmem(
+          dst, src, layout.rows * layout.row_bytes, group_to_pe[peer]);
+    }
+  } else {
+    // A workgroup owns one peer and its completion state. Concurrent quiets
+    // on the SDMA default context can consume the same pending-queue bits.
+    __shared__ rocshmem_ctx_t ctx;
+    __shared__ bool has_ctx;
+    const auto status = rocshmem_wg_ctx_create(ROCSHMEM_CTX_WG_PRIVATE, &ctx);
+    if (threadIdx.x == 0) {
+      has_ctx = status == 0;
+    }
+    __syncthreads();
+    const bool owns_ctx = has_ctx;
+    if (threadIdx.x == 0) {
+      const int pe = group_to_pe[peer];
+      const size_t part = blockIdx.x % blocks_per_remote;
+      const size_t first = layout.rows * part / blocks_per_remote;
+      const size_t last = layout.rows * (part + 1) / blocks_per_remote;
+      // Scalar GETs use the byte threshold, not the higher cooperative cutoff.
+      // Bound the number of outstanding packets even for very long sequences.
+      for (size_t batch = first; batch < last; batch += kNDGetBatchRows) {
+        const auto end = batch + kNDGetBatchRows < last
+            ? batch + kNDGetBatchRows
+            : last;
+        for (size_t row = batch; row < end; ++row) {
+          auto* dst_row = dst + row * layout.dst_row_stride;
+          const auto* src_row = src + row * layout.src_row_stride;
+          if (owns_ctx) {
+            rocshmem_ctx_getmem_nbi(ctx, dst_row, src_row, layout.row_bytes, pe);
+          } else {
+            // Fall back without waiting for another workgroup's context.
+            rocshmem_getmem(dst_row, src_row, layout.row_bytes, pe);
+          }
+        }
+        if (owns_ctx) {
+          rocshmem_ctx_quiet(ctx);
+        }
+      }
+    }
+    __syncthreads();
+    if (owns_ctx) {
+      rocshmem_wg_ctx_destroy(&ctx);
+    }
+  }
+}
+#endif
+
+void rocshmem_all_to_all_nd(
+    const at::Tensor& input,
+    at::Tensor& out,
+    int64_t scatter_dim,
+    int64_t gather_dim,
+    const std::string& group_name) {
+  const bool column_scatter = scatter_dim == 1 && gather_dim == 0;
+  TORCH_CHECK(
+      column_scatter || (scatter_dim == 0 && gather_dim == 1),
+      "all_to_all_nd: supported (scatter_dim, gather_dim) pairs are (1, 0) and (0, 1)");
+  TORCH_CHECK(
+      input.layout() == c10::kStrided && (input.dim() == 2 || input.dim() == 3),
+      "all_to_all_nd: input must be a strided 2-D or 3-D tensor");
+  TORCH_CHECK(input.stride(-1) == 1, "all_to_all_nd: innermost input dimension must be contiguous");
+  TORCH_CHECK(input.device() == out.device(), "all_to_all_nd: input and out must be on the same device");
+  TORCH_CHECK(input.scalar_type() == out.scalar_type(), "all_to_all_nd: input and out must have the same dtype");
+  TORCH_CHECK(out.is_contiguous(), "all_to_all_nd: out must be contiguous");
+  const auto group = c10d::resolve_process_group(group_name);
+  const int rank = group->getRank();
+  const int peers = group->getSize();
+  TORCH_CHECK(rank >= 0 && rank < peers, "all_to_all_nd: caller is not a member of the group");
+  const bool expanded = input.dim() == 3;
+  TORCH_CHECK(
+      expanded ? input.size(scatter_dim) == peers
+               : input.size(scatter_dim) % peers == 0,
+      "all_to_all_nd: expanded scatter dimension must match group size, "
+      "or flattened scatter dimension must be divisible by group size (",
+      peers, ")");
+
+  const int64_t rows = column_scatter ? input.size(0)
+      : (expanded ? input.size(1) : input.size(0) / peers);
+  const int64_t cols = !column_scatter || expanded ? input.size(-1)
+      : input.size(1) / peers;
+  const auto shape_3d = column_scatter
+      ? std::array<int64_t, 3>{peers, rows, cols}
+      : std::array<int64_t, 3>{rows, peers, cols};
+  const int flat_dim = column_scatter ? 0 : 1;
+  const bool flat_output = out.dim() == 2 &&
+      out.size(flat_dim) % peers == 0 &&
+      out.size(flat_dim) / peers == (column_scatter ? rows : cols) &&
+      out.size(1 - flat_dim) == (column_scatter ? cols : rows);
+  TORCH_CHECK(
+      out.sizes().equals(shape_3d) || flat_output,
+      "all_to_all_nd: out must have shape ", at::IntArrayRef(shape_3d),
+      " or its flattened equivalent; got ", out.sizes());
+  TORCH_CHECK(
+      symm::get_backend(input.device()) == "NVSHMEM" && symm::is_symm_mem_tensor(input),
+      "all_to_all_nd: input must be allocated in rocSHMEM symmetric memory");
+  if (input.numel() == 0) {
+    return;
+  }
+
+  c10::cuda::CUDAGuard device_guard(input.device());
+  auto handle = symm::rendezvous(input, group_name);
+  const size_t element_bytes = input.element_size();
+  const size_t row_bytes = cols * element_bytes;
+  const size_t shard_stride = column_scatter
+      ? static_cast<size_t>(expanded ? input.stride(1) : cols)
+      : static_cast<size_t>(input.stride(0)) * (expanded ? 1 : rows);
+  const StridedGet layout{
+      static_cast<size_t>(rows),
+      row_bytes,
+      (column_scatter || !expanded ? input.stride(0) : input.stride(1)) * element_bytes,
+      column_scatter ? row_bytes : peers * row_bytes,
+      column_scatter ? rows * row_bytes : row_bytes};
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const bool direct_access = handle->world_within_direct_access();
+  RocshmemGroupExchange exchange(
+      group_name, group, input.get_device(), stream, direct_access);
+  // Overlapping output must not overwrite live input before peer retirement.
+  const bool same_storage = input.is_alias_of(out);
+  bool needs_temp = same_storage;
+#if defined(USE_SDMA)
+  const bool sdma = use_sdma_nd_get();
+  const bool linear = rows == 1 ||
+      (layout.src_row_stride == row_bytes && layout.dst_row_stride == row_bytes);
+  const bool paired =
+      sdma && rows == 1 && direct_access && peers > 1 && exchange.paired();
+  char* allocation_base = nullptr;
+  size_t allocation_bytes = 0;
+  NDPackedDescriptor local{};
+  if (paired) {
+    const auto storage = input.storage();
+    const auto storage_addr =
+        reinterpret_cast<uintptr_t>(storage.data_ptr().get());
+    const auto input_addr = reinterpret_cast<uintptr_t>(input.const_data_ptr());
+    const auto out_addr = reinterpret_cast<uintptr_t>(out.const_data_ptr());
+    const auto storage_offset = handle->get_offset();
+    // The local counterpart of the same symmetric allocation is the
+    // address template for both remote offsets, including MemPool views.
+    const auto base = storage_addr - storage_offset;
+    allocation_base = reinterpret_cast<char*>(base);
+    allocation_bytes = handle->get_buffer_size();
+    local = {
+        input_addr - base, shard_stride * element_bytes, kNDNoOutput, row_bytes};
+    TORCH_INTERNAL_ASSERT(
+        input_addr >= storage_addr &&
+        nd_tiles_fit(
+            input_addr - storage_addr, local.src_stride, row_bytes, peers,
+            storage.nbytes()) &&
+        nd_tiles_fit(
+            local.src_offset, local.src_stride, row_bytes, peers,
+            allocation_bytes));
+    const size_t input_span = (peers - 1) * local.src_stride + row_bytes;
+    const bool disjoint =
+        nd_ranges_disjoint(input_addr, input_span, out_addr, peers * row_bytes);
+    const bool out_in_storage = same_storage && out_addr >= storage_addr &&
+        nd_tiles_fit(
+            out_addr - storage_addr, row_bytes, row_bytes, peers,
+            storage.nbytes()) &&
+        nd_tiles_fit(
+            out_addr - base, row_bytes, row_bytes, peers, allocation_bytes);
+    if (out_in_storage && disjoint) {
+      local.out_offset = out_addr - base;
+    }
+    needs_temp = (same_storage && !out_in_storage) || !disjoint;
+  }
+#else
+  constexpr bool paired = false;
+#endif
+  auto target = needs_temp ? at::empty_like(out) : out;
+  auto* dst = static_cast<char*>(target.mutable_data_ptr());
+  const auto* src = static_cast<const char*>(input.const_data_ptr()) +
+      rank * shard_stride * element_bytes;
+  const auto* group_to_pe = handle->get_rank_to_global_rank_dev();
+  if (!paired) {
+    exchange.barrier();
+  }
+#if defined(USE_SDMA)
+  if (sdma) {
+    const int blocks_per_remote = linear
+        ? 1
+        : std::min<size_t>(
+              kNDStridedBlocksPerPeer,
+              at::ceil_div(layout.rows, kNDGetBatchRows));
+    const int self_blocks = std::min<size_t>(
+        kNDSelfBlocks,
+        linear ? at::ceil_div(layout.rows * row_bytes, size_t{4096}) : layout.rows);
+    const auto blocks = (peers - 1) * blocks_per_remote + self_blocks;
+    if (paired) {
+      auto* signal_pads = exchange.handshake_pads();
+      const auto handshake = [&](bool publish_descriptor) {
+        rocshmem_packed_nd_handshake<<<1, kNDGetThreads, 0, stream>>>(
+            signal_pads, rank, peers, exchange.descriptor_pads(), local,
+            publish_descriptor);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      };
+      handshake(true);
+      rocshmem_packed_nd_exchange<<<1 + self_blocks, kNDGetThreads, 0, stream>>>(
+          dst,
+          src,
+          group_to_pe,
+          rank,
+          peers,
+          row_bytes,
+          layout.dst_peer_stride,
+          allocation_base,
+          allocation_bytes,
+          exchange.descriptor_pads(),
+          local);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      handshake(false);
+    } else if (linear) {
+      rocshmem_sdma_nd_get<true><<<blocks, kNDGetThreads, 0, stream>>>(
+          dst, src, group_to_pe, rank, peers, layout, blocks_per_remote);
+    } else {
+      rocshmem_sdma_nd_get<false><<<blocks, kNDGetThreads, 0, stream>>>(
+          dst, src, group_to_pe, rank, peers, layout, blocks_per_remote);
+    }
+  } else
+#endif
+  {
+    rocshmem_strided_get<<<
+        dim3(peers, std::min<int64_t>(rows, 16)), 256, 0, stream>>>(
+        dst, src, group_to_pe, rank, layout);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (!paired) {
+    exchange.barrier();
+  }
+  if (!target.is_same(out)) {
+    out.copy_(target);
+  }
+}
+
+} // namespace
 
 // This is an exclusive prefix sum function that calculates read (or write) offsets for each peer.
 __device__ int64_t prefixSum(int64_t *odata, int64_t *idata, int n) {
@@ -914,6 +1554,7 @@ void all_to_all_vdev_2d_offset(
 }
 
 void release_nvshmem_team_pool(const std::string& group_name) {
+  release_rocshmem_group_pads(group_name);
   TeamManager::release_group_if_initialized(group_name);
 }
 
@@ -926,6 +1567,7 @@ TORCH_LIBRARY_IMPL(symm_mem, CUDA, m) {
   m.impl("nvshmem_wait_for_signal", c10d::nvshmem_extension::nvshmem_wait_for_signal);
   m.impl("nvshmem_put_with_signal", c10d::nvshmem_extension::nvshmem_put_with_signal);
   m.impl("nvshmem_all_to_all", c10d::nvshmem_extension::nvshmem_all_to_all);
+  m.impl("_rocshmem_all_to_all_nd", c10d::nvshmem_extension::rocshmem_all_to_all_nd);
   m.impl("all_to_all_vdev", c10d::nvshmem_extension::all_to_all_vdev);
   m.impl("all_to_all_vdev_2d", c10d::nvshmem_extension::all_to_all_vdev_2d);
   m.impl("all_to_all_vdev_2d_offset", c10d::nvshmem_extension::all_to_all_vdev_2d_offset);

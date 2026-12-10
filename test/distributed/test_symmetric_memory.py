@@ -3365,6 +3365,429 @@ class SymmMemCollectiveTest(MultiProcContinuousTest):
         self.assertTrue(out.eq(ref).all())
 
 
+@instantiate_parametrized_tests
+@skipIf(not TEST_WITH_ROCM, "requires ROCm")
+@requires_accelerator_p2p_access()
+class RocshmemAllToAllNDTest(MultiProcContinuousTest):
+    @property
+    def device(self):
+        return torch.device("cuda", self.rank)
+
+    @classmethod
+    def _spawn_processes(cls, world_size):
+        # Select the allocator before the test worker imports torch.
+        if symm_mem.is_nvshmem_available():
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "TORCH_SYMMMEM": "NVSHMEM",
+                    "ROCSHMEM_SDMA_ENABLED": os.environ.get(
+                        "ROCSHMEM_SDMA_ENABLED", "1"
+                    ),
+                },
+            ):
+                super()._spawn_processes(world_size)
+        else:
+            super()._spawn_processes(world_size)
+
+    def _init_process(self):
+        torch.cuda.set_device(self.device)
+        if not symm_mem.is_nvshmem_available():
+            self.skipTest("rocSHMEM is not available")
+
+    def _reference(self, inp, scatter_dim, group):
+        p = group.size()
+        if inp.ndim == 2:
+            rows, cols = inp.shape
+            inp = (
+                inp.reshape(rows, p, cols // p)
+                if scatter_dim
+                else inp.reshape(p, rows // p, cols)
+            )
+        send = inp.transpose(0, 1).contiguous() if scatter_dim else inp.contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=group)
+        return recv if scatter_dim else recv.transpose(0, 1)
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("scatter_dim", [0, 1])
+    @parametrize("input_3d", [False, True])
+    @parametrize("out_2d", [False, True])
+    def test_strided_layout(self, scatter_dim, input_3d, out_2d):
+        self._init_process()
+        group = dist.group.WORLD
+        p, rows, cols = group.size(), 19, 7
+        if scatter_dim and input_3d and out_2d:
+            # Exercise multiple SDMA batches, including nonempty partial batches.
+            rows, cols = 133, 1025
+        if input_3d:
+            shape = (rows, p, cols) if scatter_dim else (p, rows, cols)
+            stride = (shape[1] * (cols + 3) + 2, cols + 3, 1)
+        else:
+            shape = (rows, p * cols) if scatter_dim else (p * rows, cols)
+            stride = (shape[1] + 5, 1)
+        n = 1 + sum((s - 1) * st for s, st in zip(shape, stride))
+        storage = symm_mem.empty(n + 5, dtype=torch.int32, device=self.device)
+        inp = storage.as_strided(shape, stride, storage_offset=5)
+        inp.copy_(
+            torch.arange(inp.numel(), device=self.device).reshape(shape)
+            + self.rank * inp.numel()
+        )
+        ref = self._reference(inp, scatter_dim, group)
+        out_shape = (
+            ((p * rows, cols) if scatter_dim else (rows, p * cols))
+            if out_2d
+            else ref.shape
+        )
+        backing = torch.full(
+            (inp.numel() + 2,), -1, device=self.device, dtype=inp.dtype
+        )
+        out = backing[1:-1].view(out_shape)
+        symm_mem.rendezvous(inp, group=group)
+        self.assertIsNone(
+            symm_mem.all_to_all_nd(
+                inp, out, scatter_dim, 1 - scatter_dim, group=group.group_name
+            )
+        )
+        self.assertEqual(out, ref.reshape(out_shape))
+        self.assertEqual(
+            backing[:: backing.numel() - 1], torch.full_like(backing[:2], -1)
+        )
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("layout", ["strided", "packed_rows", "packed_columns"])
+    def test_stream_reuse_compile_and_graph(self, layout):
+        self._init_process()
+        group = dist.group.WORLD
+        p = group.size()
+        scatter_dim = 0 if layout == "packed_rows" else 1
+        storage_shape = {
+            "strided": (5, p, 8192),
+            "packed_rows": (p, 1, 8193),
+            "packed_columns": (p, 5, 8192),
+        }[layout]
+        storage = symm_mem.empty(*storage_shape, dtype=torch.float, device=self.device)
+        inp = storage.transpose(0, 1) if layout == "packed_columns" else storage
+        shape = inp.shape
+        out = torch.empty((shape[1], shape[0], shape[2]), device=self.device)
+        compiled_out = torch.empty_like(out)
+        symm_mem.rendezvous(inp, group=group)
+        values = torch.arange(inp.numel(), dtype=inp.dtype, device=self.device).view(
+            shape
+        )
+        values = values + self.rank * inp.numel()
+        ref = self._reference(values, scatter_dim, group)
+        producer = torch.cuda.Stream()
+        consumer = torch.cuda.Stream()
+        producer.wait_stream(torch.cuda.current_stream())
+        group_name = group.group_name
+
+        def exchange(src, dst):
+            symm_mem.all_to_all_nd(
+                src, dst, scatter_dim, 1 - scatter_dim, group=group_name
+            )
+
+        with torch.cuda.stream(producer):
+            inp.copy_(values)
+            exchange(inp, out)
+            compiled = torch.compile(exchange, backend="aot_eager", fullgraph=True)
+            compiled(inp, compiled_out)
+            for step in range(3):
+                inp.copy_(values + step)
+                exchange(inp, out)
+            inp.fill_(-1)
+        consumer.wait_stream(producer)
+        with torch.cuda.stream(consumer):
+            self.assertEqual(compiled_out, ref)
+            self.assertEqual(out, ref + 2)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=producer):
+            inp.copy_(values)
+            exchange(inp, out)
+        with torch.cuda.stream(producer):
+            for step in (1, 2):
+                values.add_(1)
+                graph.replay()
+                self.assertEqual(out, ref + step)
+            aliased_out = storage.view(out.shape)
+            exchange(inp, aliased_out)
+            self.assertEqual(aliased_out, ref + 2)
+        producer.synchronize()
+
+    @skip_if_lt_x_gpu(2)
+    def test_packed_and_strided_reuse_group_pad(self):
+        self._init_process()
+        group = dist.group.WORLD
+        p = group.size()
+        packed_shape, strided_shape = (p, 1, 8193), (p, 5, 1025)
+        packed = symm_mem.empty(*packed_shape, dtype=torch.int32, device=self.device)
+        strided = symm_mem.empty(*strided_shape, dtype=torch.int32, device=self.device)
+        for inp in (packed, strided):
+            symm_mem.rendezvous(inp, group=group)
+
+        def values(inp):
+            return (
+                torch.arange(inp.numel(), device=self.device, dtype=inp.dtype).view(
+                    inp.shape
+                )
+                + self.rank * inp.numel()
+            )
+
+        a, b = values(packed), values(strided)
+        ref_a, ref_b = (self._reference(x, 0, group) for x in (a, b))
+        steps = 9
+        out_a, out_b = (
+            torch.empty((steps, *ref.shape), dtype=ref.dtype, device=self.device)
+            for ref in (ref_a, ref_b)
+        )
+        streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+        for stream in streams:
+            stream.wait_stream(torch.cuda.current_stream())
+
+        # Alternate paired and barrier-based exchanges on the same group-private
+        # pad, with no explicit cross-stream order between the exchanges.
+        for step in range(steps):
+            for inp, src, out, stream in zip(
+                (packed, strided), (a, b), (out_a, out_b), streams
+            ):
+                with torch.cuda.stream(stream):
+                    inp.copy_(src + step)
+                    symm_mem.all_to_all_nd(inp, out[step], 0, 1, group=group.group_name)
+                    inp.fill_(-1)
+        for stream in streams:
+            torch.cuda.current_stream().wait_stream(stream)
+        offsets = torch.arange(steps, dtype=ref_a.dtype, device=self.device).view(
+            steps, 1, 1, 1
+        )
+        self.assertEqual(out_a, ref_a + offsets)
+        self.assertEqual(out_b, ref_b + offsets)
+
+    @skip_if_lt_x_gpu(4)
+    @parametrize("cols", [32775, 524288])
+    def test_paired_direction_outputs_and_replay(self, cols):
+        self._init_process()
+        ranks = [0, 2, 3]
+        group = dist.new_group(ranks)
+        # Cross multiple grid-stride iterations of the self copy, with a
+        # non-vector-aligned tail for the differently aligned views below.
+        p = len(ranks)
+        storage = symm_mem.empty(10 * cols, dtype=torch.int32, device=self.device)
+        if self.rank in ranks:
+            local = ranks.index(self.rank)
+            # The paired SDMA exchange publishes each rank's source layout,
+            # so the layouts may differ between ranks.
+            skew = self.rank if os.environ.get("ROCSHMEM_SDMA_ENABLED") == "1" else 0
+            large = cols == 524288
+            start = 3 * cols + 32 + (4 * skew if large else skew)
+            stride = cols + (16 + 4 * skew if large else 9 + skew)
+            inp = storage.as_strided((p, 1, cols), (stride, cols, 1), start)
+            disjoint = storage.narrow(
+                0, 6 * cols + 128 + (4 * self.rank if large else self.rank), p * cols
+            )
+            disjoint = disjoint.view(1, p, cols)
+            before_offset = (
+                (4 + 4 * self.rank + (local == 1)) if large else 1 + self.rank
+            )
+            before = storage.narrow(0, before_offset, p * cols).view_as(disjoint)
+            overlap = storage.narrow(0, start + 1, p * cols).view_as(disjoint)
+            ordinary = torch.empty_like(disjoint)
+            symm_mem.rendezvous(inp, group=group)
+            values = (
+                torch.arange(inp.numel(), device=self.device, dtype=inp.dtype)
+                .view(inp.shape)
+                .add_(self.rank * inp.numel())
+            )
+            ref = self._reference(values, 0, group)
+            outputs = (
+                before,
+                disjoint,
+                ordinary if local == 2 else disjoint,
+                overlap if local == 0 else disjoint,
+                ordinary,
+            )
+            observed = torch.empty(
+                (len(outputs), *ref.shape), device=self.device, dtype=inp.dtype
+            )
+
+            def exchange_sequence():
+                for step, out in enumerate(outputs):
+                    inp.copy_(values + step)
+                    if step % 2:
+                        symm_mem.all_to_all_nd(
+                            inp.transpose(0, 1),
+                            out.transpose(0, 1),
+                            1,
+                            0,
+                            group=group.group_name,
+                        )
+                    else:
+                        symm_mem.all_to_all_nd(inp, out, 0, 1, group=group.group_name)
+                    observed[step].copy_(out)
+                    inp.fill_(-1)
+
+            expected = ref + torch.arange(
+                len(outputs), device=self.device, dtype=inp.dtype
+            ).view(-1, 1, 1, 1)
+            exchange_sequence()
+            self.assertEqual(observed, expected)
+
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                exchange_sequence()
+            with torch.cuda.stream(stream):
+                for step in (1, 2, 3):
+                    values.add_(1)
+                    graph.replay()
+                    self.assertEqual(observed, expected + step)
+            stream.synchronize()
+            dist.destroy_process_group(group)
+        dist.barrier()
+
+    @skip_if_lt_x_gpu(4)
+    def test_subgroups(self):
+        self._init_process()
+        storage = symm_mem.empty(3 * 8193, dtype=torch.int32, device=self.device)
+        for rank_sets in (
+            ([0, 2], [1, 3]),
+            ([0, 1, 3],),
+            ([0, 2], [1, 3]),
+            ([2],),
+        ):
+            groups = []
+            for ranks in rank_sets:
+                group = dist.new_group(ranks)
+                name = [group.group_name if self.rank == ranks[0] else None]
+                dist.broadcast_object_list(name, src=ranks[0])
+                groups.append((group, name[0]))
+            for idx, (ranks, (group, name)) in enumerate(zip(rank_sets, groups)):
+                p = len(ranks)
+                rows, cols = (3, 7) if idx else (1, 8193)
+                inp = storage[: p * rows * cols].view(p * rows, cols)
+                out = torch.empty((rows, p, cols), dtype=inp.dtype, device=self.device)
+                if self.rank not in ranks:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "resolve the process group"
+                    ):
+                        symm_mem.all_to_all_nd(inp, out, 0, 1, group=name)
+                    continue
+                symm_mem.rendezvous(inp, group=group)
+                inp.copy_(
+                    torch.arange(inp.numel(), device=self.device).view(inp.shape)
+                    + self.rank * inp.numel()
+                )
+                ref = self._reference(inp, 0, group)
+                # Different groups issue different numbers of exchanges.
+                for step in range(idx + 2):
+                    symm_mem.all_to_all_nd(inp, out, 0, 1, group=name)
+                    inp.add_(1)
+                self.assertEqual(out, ref + idx + 1)
+                dist.destroy_process_group(group)
+            dist.barrier()
+
+    @skip_if_lt_x_gpu(2)
+    def test_invalid_shapes(self):
+        self._init_process()
+        group = dist.group.WORLD.group_name
+        p = dist.get_world_size()
+        inp = symm_mem.empty(2, p, 7, device=self.device)
+        out = torch.empty((p, 2, 7), device=self.device)
+        for src, dst, scatter, gather, error in (
+            (inp, out, 0, 0, "supported .* pairs"),
+            (inp.flatten(), out, 1, 0, "2-D or 3-D"),
+            (inp.transpose(0, 2), out, 1, 0, "innermost input dimension"),
+            (inp[:, :-1], out, 1, 0, "group size"),
+            (inp.flatten(1)[:, 1:], out, 1, 0, "divisible"),
+            (inp, out.transpose(1, 2), 1, 0, "out must be contiguous"),
+            (inp, out.flatten(), 1, 0, "out must have shape"),
+            (inp, out.to(torch.int32), 1, 0, "same dtype"),
+            (torch.empty_like(inp), out, 1, 0, "rocSHMEM symmetric memory"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, error):
+                symm_mem.all_to_all_nd(src, dst, scatter, gather, group=group)
+        with self.assertRaisesRegex(RuntimeError, "resolve the process group"):
+            symm_mem.all_to_all_nd(inp, out, 1, 0, group="invalid_nd_group")
+
+
+@skipIf(not TEST_WITH_ROCM, "requires ROCm")
+class RocshmemCompilerImportTest(TestCase):
+    def test_inductor_worker_startup_import(self):
+        # A fresh worker imports Dynamo before symmetric memory, unlike this
+        # test process. A circular import closes every subsequent compiler job.
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from torch._inductor.async_compile import pre_fork_setup",
+            ],
+            check=True,
+            timeout=60,
+        )
+
+
+@skipIf(not TEST_WITH_ROCM, "requires ROCm")
+@requires_accelerator_p2p_access()
+class RocshmemNDBackendSwitchTest(TestCase):
+    @skip_if_lt_x_gpu(2)
+    def test_nd_after_backend_switch(self):
+        if not symm_mem.is_nvshmem_available() or not dist.is_nccl_available():
+            self.skipTest("requires rocSHMEM and RCCL")
+        # Select the backend before process-group setup or test harness imports
+        # can use the startup allocator.
+        worker = textwrap.dedent("""
+            import os
+            from datetime import timedelta
+
+            import torch
+            import torch.distributed as dist
+            import torch.distributed._symmetric_memory as symm_mem
+
+            rank = int(os.environ["LOCAL_RANK"])
+            device = torch.device("cuda", rank)
+            torch.cuda.set_device(device)
+            if symm_mem.get_backend(device) != "CUDA":
+                raise AssertionError("Expected the CUDA startup allocator")
+            symm_mem.set_backend("NVSHMEM")
+
+            dist.init_process_group("nccl", device_id=device, timeout=timedelta(seconds=30))
+            try:
+                peers = dist.get_world_size()
+                group = dist.new_group(list(range(peers)))
+                values = torch.arange(2 * peers * 4, device=device).view(2, peers, 4)
+                inp = symm_mem.empty(*values.shape, device=device, dtype=values.dtype)
+                inp.copy_(values + rank * values.numel())
+                out = torch.empty((peers, 2, 4), device=device, dtype=inp.dtype)
+                symm_mem.rendezvous(inp, group=group)
+                symm_mem.all_to_all_nd(inp, out, 1, 0, group=group.group_name)
+                expected = torch.stack(
+                    [values[:, rank, :] + peer * values.numel() for peer in range(peers)]
+                )
+                torch.testing.assert_close(out, expected)
+            finally:
+                dist.destroy_process_group()
+            """)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--standalone",
+                "--nproc-per-node=2",
+                "--no-python",
+                sys.executable,
+                "-c",
+                worker,
+            ],
+            env={**os.environ, "TORCH_SYMMMEM": "CUDA"},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 @requires_accelerator_p2p_access()
 class SymmMemAllReduceOrderingTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)

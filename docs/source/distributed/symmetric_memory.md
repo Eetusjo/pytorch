@@ -38,7 +38,8 @@ project-wide PyTorch stability levels or backward-compatibility guarantees:
 | `multimem_one_shot_all_reduce`, `multimem_one_shot_all_reduce_out`, and `multimem_one_shot_reduce_out` | Experimental | Hardware-specific | Compiler-oriented multimem variants. Their reduction order is not fixed, so all ranks are not guaranteed to receive bitwise-identical results. |
 | `get_remote_tensors` | Alpha | Hardware-specific | Create local tensor views of peer allocations when every peer is directly addressable. The views require explicit cross-rank synchronization. |
 | `nvshmem_*`, `all_to_all_vdev*`, `tile_reduce`, and `multi_root_tile_reduce` | Alpha | Backend-specific | NVSHMEM or rocSHMEM transport and device-driven collectives. Availability differs by operation and SHMEM implementation. |
-| `reduce_scatter_offset` and `all_to_all_nd` | Alpha | Backend-specific | NCCL-backend routing and multidimensional all-to-all. |
+| `reduce_scatter_offset` | Alpha | Backend-specific | NCCL-backend routing. |
+| `all_to_all_nd` | Alpha | Backend-specific | Multidimensional all-to-all on the NCCL backend or, on ROCm, the `NVSHMEM` backend with rocSHMEM and directly accessible single-node peers. |
 | `put_signal` and `wait_signal` | Experimental | Backend-specific | One-sided signaling; currently implemented only for the NCCL backend. |
 | `_low_contention_*`, `_async_input_mm`, `_rendezvous`, and `_barrier` | Internal | Compiler-facing | Compiler and dispatcher implementation details. |
 | `one_shot_all_reduce_copy`, `one_shot_all_reduce_copy_out`, `two_shot_all_reduce_out`, and `reduce_scatter_out` | Internal | Compiler-facing | Compiler buffer-planning variants. Use the documented allocating or in-place operator instead. |
@@ -54,6 +55,31 @@ The `torch.ops.symm_mem` namespace also does not provide a stable public
 autograd contract. For training graphs, prefer expressing the unfused
 collective and computation with higher-level PyTorch APIs and allowing the
 compiler to select a Symmetric Memory fusion when applicable.
+
+### rocSHMEM multidimensional all-to-all on ROCm
+
+On ROCm, `all_to_all_nd` accepts inputs from the `NVSHMEM` (rocSHMEM)
+symmetric allocator. The process group must be a single-node group whose
+GPUs can access one another directly. It may be a subgroup: the exchange
+does not involve ranks outside the group. Run the exchange eagerly on the
+group once before capturing it in a CUDA/HIP graph, so that its
+synchronization state exists.
+
+On an SDMA-capable rocSHMEM build, `ROCSHMEM_SDMA_ENABLED=1` selects
+schedules that issue few, large transfers:
+
+- When each peer's shard is contiguous at both ends, the exchange issues
+  one transfer per remote peer.
+- For data already packed by destination, a symmetric input of shape
+  `[group_size, 1, tile_elements]` and a contiguous output of shape
+  `[1, group_size, tile_elements]` with `(scatter_dim=0, gather_dim=1)`
+  exchange directly between peer pairs on IPC groups of 2-4 ranks. A pair
+  uses PUTs when both outputs are views of the same symmetric allocation
+  as their inputs and do not overlap them, and GETs otherwise. Overlapping
+  outputs go through a temporary.
+
+rocSHMEM still chooses the transfer engine from its runtime configuration,
+topology, and transfer size.
 
 (symmetric-memory-stream-ordering)=
 ### Stream ordering
