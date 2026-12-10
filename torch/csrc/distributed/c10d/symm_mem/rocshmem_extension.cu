@@ -49,6 +49,7 @@
 
 #include <c10/hip/HIPException.h>
 #include <rocshmem/rocshmem.hpp>
+#include <torch/csrc/distributed/c10d/symm_mem/rocshmem_async_tp.cuh>
 
 using namespace rocshmem;
 namespace c10d::nvshmem_extension {
@@ -1568,6 +1569,14 @@ TORCH_LIBRARY_IMPL(symm_mem, CUDA, m) {
   m.impl("nvshmem_put_with_signal", c10d::nvshmem_extension::nvshmem_put_with_signal);
   m.impl("nvshmem_all_to_all", c10d::nvshmem_extension::nvshmem_all_to_all);
   m.impl("_rocshmem_all_to_all_nd", c10d::nvshmem_extension::rocshmem_all_to_all_nd);
+  m.impl("_rocshmem_async_tp_workspace", c10d::nvshmem_extension::rocshmem_async_tp_workspace);
+  m.impl("_rocshmem_async_tp_workspace_grow", c10d::nvshmem_extension::rocshmem_async_tp_workspace_grow);
+  m.impl("_rocshmem_async_tp_barrier", c10d::nvshmem_extension::rocshmem_async_tp_barrier);
+  m.impl("_rocshmem_async_tp_push_available", c10d::nvshmem_extension::rocshmem_async_tp_push_available);
+  m.impl("_rocshmem_async_tp_put_peers", c10d::nvshmem_extension::rocshmem_async_tp_put_peers);
+  m.impl("_rocshmem_async_tp_ag_wait_wave", c10d::nvshmem_extension::rocshmem_async_tp_ag_wait_wave);
+  m.impl("_rocshmem_async_tp_ag_send_bank", c10d::nvshmem_extension::rocshmem_async_tp_ag_send_bank);
+  m.impl("_rocshmem_async_tp_ag_retire_bank", c10d::nvshmem_extension::rocshmem_async_tp_ag_retire_bank);
   m.impl("all_to_all_vdev", c10d::nvshmem_extension::all_to_all_vdev);
   m.impl("all_to_all_vdev_2d", c10d::nvshmem_extension::all_to_all_vdev_2d);
   m.impl("all_to_all_vdev_2d_offset", c10d::nvshmem_extension::all_to_all_vdev_2d_offset);

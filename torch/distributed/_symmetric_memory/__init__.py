@@ -617,6 +617,19 @@ class _ScaleMode(Enum):
     MX_SWIZZLED = "mx-swizzled"
 
 
+_ROCSHMEM_ASYNC_TP_SCALINGS = (ScalingType.TensorWise.value, ScalingType.RowWise.value)
+
+
+def _rocshmem_async_tp_enabled() -> bool:
+    # Opt-in: on ROCm, the fused all-gather + matmul and matmul + reduce-scatter
+    # (and their scaled variants) exchange row tiles through rocSHMEM for the
+    # cases _rocshmem_async_tp accepts; see that module.
+    return (
+        torch.version.hip is not None
+        and os.getenv("TORCH_SYMM_MEM_ENABLE_ROCSHMEM_ASYNC_TP") == "1"
+    )
+
+
 # The swizzled 32x4x4 layout stores scales in 128-row tiles, ordered by row tile.
 # When each rank's share of the rows is a multiple of 128, concatenating per-rank
 # scales equals swizzling the concatenated rows, and each rank's slice of the
@@ -734,6 +747,63 @@ def _scaled_mm_v2_out(
     )
 
 
+def _rocshmem_ag_can_direct_scaled(
+    a: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale: torch.Tensor | None,
+    scaling: ScalingType | None,
+    kwargs_list: list[dict[str, Any]],
+    outputs: list[torch.Tensor],
+) -> bool:
+    if not (
+        scaling in (ScalingType.RowWise, ScalingType.TensorWise)
+        and torch.version.hip is not None
+        and a.device.type == "cuda"
+        and a.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and a.layout == torch.strided
+        and a.is_contiguous()
+        and a.shape[1] > 0
+        and a.shape[1] % 16 == 0
+        and scale is not None
+        and scale.device == a.device
+        and scale.dtype == torch.float32
+        and scale.is_contiguous()
+        and weights
+    ):
+        return False
+    recipe = [scaling.value]
+    no_swizzle = [SwizzleType.NO_SWIZZLE.value]
+    for b, kwargs, out in zip(weights, kwargs_list, outputs):
+        scale_b = kwargs.get("scale_b")
+        n = b.shape[1]
+        if not (
+            b.device == a.device
+            and b.dtype == a.dtype
+            and b.layout == torch.strided
+            and b.shape[0] == a.shape[1]
+            and n > 0
+            and n % 16 == 0
+            and b.t().is_contiguous()
+            and b.data_ptr() % 16 == 0
+            and out.dtype == torch.bfloat16
+            and kwargs.get("bias") is None
+            and kwargs.get("recipe_a") == kwargs.get("recipe_b") == recipe
+            and kwargs.get("swizzle_a") == kwargs.get("swizzle_b") == no_swizzle
+            and scale_b is not None
+            and scale_b.device == a.device
+            and scale_b.dtype == torch.float32
+            and scale_b.is_contiguous()
+            and scale_b.data_ptr() % 16 == 0
+            and (
+                scale_b.numel() == 1
+                if scaling == ScalingType.TensorWise
+                else scale_b.shape == (1, n)
+            )
+        ):
+            return False
+    return True
+
+
 def _fused_all_gather_matmul_impl(
     mm_out_op: Callable[..., torch.Tensor],
     A_shard: torch.Tensor,
@@ -792,15 +862,137 @@ def _fused_all_gather_matmul_impl(
     def unflatten(t: torch.Tensor) -> torch.Tensor:
         return t.view(*leading_dims, -1).flatten(0, 1).movedim(0, gather_dim)
 
-    A_flat = A_shard_flat.new_empty(
+    ag_shape = (
         A_shard_flat.shape[0] * group.size(),
         A_shard_flat.shape[1],
     )
-
     outputs = [
-        A_flat.new_empty(A_flat.shape[0], B.shape[1], dtype=out_dtype or B.dtype)
+        A_shard_flat.new_empty((ag_shape[0], B.shape[1]), dtype=out_dtype or B.dtype)
         for B, out_dtype in zip(Bs, out_dtypes)
     ]
+    A_flat = A_shard_flat.new_empty(ag_shape) if return_A else None
+    if (
+        _rocshmem_async_tp_enabled()
+        and scale_mode != _ScaleMode.MX_SWIZZLED
+        and all(
+            recipe in _ROCSHMEM_ASYNC_TP_SCALINGS
+            for kwargs in kwargs_list
+            for recipe in kwargs.get("recipe_b", ())
+        )
+    ):
+        from ._rocshmem_async_tp import (
+            all_gather_and_consume,
+            bf16_bmm_eligible,
+            pack_rows,
+        )
+
+        shards = [A_shard_flat]
+        gathered = [A_flat]
+        if scale_mode == _ScaleMode.ROW_WISE_SHARDED:
+            if A_scale is None:
+                raise AssertionError
+            shards.append(A_scale.movedim(gather_dim, 0).flatten(0, -2))
+            gathered.append(None)
+        replicated_scale = (
+            A_scale.movedim(gather_dim, 0).flatten(0, -2)
+            if scale_mode == _ScaleMode.ROW_WISE_REPLICATED and A_scale is not None
+            else None
+        )
+
+        def consume_wave(
+            packed: list[torch.Tensor],
+            start: int,
+            count: int,
+            out: list[torch.Tensor],
+        ) -> None:
+            if scale_mode == _ScaleMode.ROW_WISE_SHARDED:
+                scale = packed[1]
+            elif replicated_scale is not None:
+                scale = pack_rows(replicated_scale, group.size(), start, count)
+            else:
+                scale = A_scale
+            for B, kwargs, dst in zip(Bs, kwargs_list, out):
+                if scale is None:
+                    mm_out_op(packed[0], B, **kwargs, out=dst)
+                else:
+                    mm_out_op(packed[0], B, scale_a=scale, **kwargs, out=dst)
+
+        # The direct consumers multiply the landed tiles in place, one batch
+        # entry per source rank, instead of first packing them rank-major.
+        def consume_direct_bf16(
+            landed: list[torch.Tensor], start: int, count: int, out: list[torch.Tensor]
+        ) -> None:
+            a = landed[0]
+            with torch.profiler.record_function(
+                "rocshmem_async_tp::all_gather_bf16_bmm"
+            ):
+                for b, dst in zip(Bs, out):
+                    torch.bmm(a, b.expand(a.shape[0], -1, -1), out=dst)
+
+        def consume_direct_fp8(
+            landed: list[torch.Tensor], start: int, count: int, out: list[torch.Tensor]
+        ) -> None:
+            batch = landed[0]
+            if scale_mode == _ScaleMode.ROW_WISE_SHARDED:
+                row_scales = landed[1]
+            elif replicated_scale is not None:
+                row_scales = replicated_scale.unflatten(0, (batch.shape[0], -1)).narrow(
+                    1, start, count
+                )
+            else:
+                row_scales = None
+            scalar = A_scale if row_scales is None else None
+            if scalar is not None and scalar.data_ptr() % 16:
+                scalar = scalar.clone()
+            with torch.profiler.record_function(
+                "rocshmem_async_tp::all_gather_fp8_direct"
+            ):
+                for rank in range(batch.shape[0]):
+                    scale = row_scales[rank] if row_scales is not None else scalar
+                    if scale is None:
+                        raise AssertionError("FP8 AG direct consumer requires a scale")
+                    # Packed/replicated row scales can start unaligned on an
+                    # odd tail. Only the affected scale slice needs a copy.
+                    if scale.data_ptr() % 16:
+                        scale = scale.clone()
+                    for b, kwargs, dst in zip(Bs, kwargs_list, out):
+                        mm_out_op(
+                            batch[rank], b, scale_a=scale, **kwargs, out=dst[rank]
+                        )
+
+        consume_direct = None
+        if scale_mode == _ScaleMode.UNSCALED:
+            if bf16_bmm_eligible(A_shard_flat, Bs):
+                consume_direct = consume_direct_bf16
+        elif _rocshmem_ag_can_direct_scaled(
+            A_shard_flat,
+            Bs,
+            shards[1]
+            if len(shards) > 1
+            else replicated_scale
+            if replicated_scale is not None
+            else A_scale,
+            scaling_type_a,
+            kwargs_list,
+            outputs,
+        ):
+            consume_direct = consume_direct_fp8
+
+        if all_gather_and_consume(
+            shards,
+            consume_wave,
+            gathered,
+            outputs,
+            group_name,
+            consume_direct=consume_direct,
+        ):
+            return (
+                unflatten(A_flat) if A_flat is not None else None,
+                [unflatten(output) for output in outputs],
+            )
+
+    if A_flat is None:
+        A_flat = A_shard_flat.new_empty(ag_shape)
     output_shards = [output.chunk(group.size()) for output in outputs]
 
     # Computing block-wise matmul along the first dim of A

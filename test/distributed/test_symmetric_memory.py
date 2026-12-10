@@ -1827,6 +1827,129 @@ skip_if_no_rocm_async_mm = lazy_skip_if(
 )
 
 
+class RocshmemAsyncTPWavePolicyTest(TestCase):
+    def test_workspace_growth_is_clamped(self) -> None:
+        from torch.distributed._symmetric_memory import _rocshmem_async_tp as impl
+
+        like = torch.empty(1)
+        group = object()
+        state = mock.Mock()
+        state.buffer = original = torch.empty(192, dtype=torch.uint8)
+        state.retired = []
+        state.growth_failed = False
+        state.captured = False
+        grow = mock.Mock(
+            side_effect=lambda _, size, *__: (
+                torch.empty(size, dtype=torch.uint8),
+                True,
+            )
+        )
+        with (
+            mock.patch.object(impl, "_workspaces", {(group, like.device): state}),
+            mock.patch.object(impl.c10d, "_get_default_group", return_value=group),
+            mock.patch.object(torch.cuda, "device", return_value=mock.MagicMock()),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ),
+            mock.patch.object(
+                torch.ops.symm_mem,
+                "_rocshmem_async_tp_workspace_grow",
+                grow,
+                create=True,
+            ),
+        ):
+            with impl._workspace(like, 257, "0", limit=256) as work:
+                self.assertIsNone(work)
+            grow.assert_not_called()
+            with impl._workspace(like, 256, "0", limit=256) as work:
+                self.assertEqual(work[0].numel(), 256)
+            grow.assert_called_once_with(like, 256, "0", original, False)
+            with impl._workspace(like, 256, "0", limit=256, min_size=192) as work:
+                self.assertIs(work[0], original)
+            with impl._workspace(like, 193, "0", limit=256) as work:
+                self.assertIs(work[0], state.buffer)
+
+    def test_workspace_reuses_oldest_geometry_in_capture(self) -> None:
+        from torch.distributed._symmetric_memory import _rocshmem_async_tp as impl
+
+        like = torch.empty(1)
+        group = object()
+        original, grown = (torch.empty(n, dtype=torch.uint8) for n in (256, 512))
+        state = mock.Mock(buffer=grown, retired=[original], growth_failed=False)
+        grow = mock.Mock()
+        for capturing in (True, False):
+            with (
+                mock.patch.object(impl, "_workspaces", {(group, like.device): state}),
+                mock.patch.object(impl.c10d, "_get_default_group", return_value=group),
+                mock.patch.object(torch.cuda, "device", return_value=mock.MagicMock()),
+                mock.patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=capturing
+                ),
+                mock.patch.object(
+                    torch.ops.symm_mem,
+                    "_rocshmem_async_tp_workspace_grow",
+                    grow,
+                    create=True,
+                ),
+            ):
+                with impl._workspace(like, 1024, "0", min_size=256) as work:
+                    self.assertIs(work[0], original)
+                with impl._workspace(like, 512, "0") as work:
+                    self.assertIs(work[0], grown)
+                grow.assert_not_called()
+
+    def test_ag_window_size(self) -> None:
+        from torch.distributed._symmetric_memory._rocshmem_async_tp import (
+            _ag_window_size,
+        )
+
+        cap, pad, peers = 512 << 20, 9216, 4
+        rows, tile, slot = 8192, 1024, cap // 8
+        self.assertEqual(_ag_window_size(rows, tile, peers, slot, pad), 8)
+        self.assertEqual(_ag_window_size(rows, tile, peers, slot + 1, pad), 7)
+        self.assertEqual(_ag_window_size(2 * tile, tile, peers, slot, pad), 2)
+        # A single wave, an oversized slot, too few signal channels and too
+        # many peers all keep the two-slot schedule.
+        self.assertEqual(_ag_window_size(tile, tile, peers, slot, pad), 0)
+        self.assertEqual(_ag_window_size(rows, tile, peers, cap + 1, pad), 0)
+        self.assertEqual(_ag_window_size(rows, tile, peers, slot, 4 * peers * 10), 0)
+        self.assertEqual(_ag_window_size(rows, tile, 9, slot, pad), 0)
+        # A scale region can push otherwise exact-fit FP8 slot data over cap.
+        fp8_with_scales = peers * 2048 * (8192 + 4)
+        self.assertEqual(_ag_window_size(16384, 2048, peers, fp8_with_scales, pad), 7)
+
+    def test_tile_rows_are_capped_without_shrinking(self) -> None:
+        from torch.distributed._symmetric_memory._rocshmem_async_tp import (
+            _cap_push_tile_rows,
+            _push_tile_and_limit,
+        )
+
+        payload_budget = (512 << 20) - 9216
+        # (rows per rank, baseline tile, peers, operand bytes per row, tile and tail)
+        for rows, baseline, peers, widths, layout in (
+            (4096, 1024, 8, (16384,), (1024, 1024)),
+            (8192, 2048, 4, (8192, 4), (2048, 2048)),
+            (32768, 1024, 4, (16384,), (3840, 2048)),
+            (16384, 1024, 8, (16384,), (1792, 256)),
+            (32768, 2048, 8, (8192, 4), (3840, 2048)),
+        ):
+            with self.subTest(rows=rows, peers=peers, widths=widths):
+                tile = _cap_push_tile_rows(
+                    rows, baseline, peers, widths, payload_budget
+                )
+                self.assertIsNotNone(tile)
+                self.assertEqual((tile, (rows - 1) % tile + 1), layout)
+        # A short one-slot tile need not be rounded to 256 rows.
+        self.assertEqual(_cap_push_tile_rows(31, 31, 4, (128, 4), 17000), 31)
+        # Never shrink an otherwise-ineligible baseline to meet this cap.
+        self.assertIsNone(_cap_push_tile_rows(4096, 1024, 8, (16384,), 1 << 20))
+        with mock.patch.object(symm_mem, "get_signal_pad_size", return_value=9215):
+            self.assertEqual(
+                _push_tile_and_limit(16384, 1024, 8, (16384,)),
+                (1792, (512 << 20) - 9216),
+            )
+
+
 # We move AsyncTP tests to a separate test suite because 1) Async TP ops are not
 # the core symmetric memory APIs, they are more like applications, 2)
 # MultiProcContinuousTest will skip all the following tests if a test fails (
@@ -1865,6 +1988,451 @@ class AsyncTPTest(MultiProcContinuousTest):
         excess = out_err - baseline_err - slack
         worst = divmod(excess.argmax().item(), excess.shape[1])
         self.assertLessEqual(excess.max().item(), 0.0, f"at index {worst}")
+
+    def _init_rocshmem_async_tp(self) -> None:
+        import gc
+
+        from torch.distributed._symmetric_memory import _rocshmem_async_tp
+
+        self._init_process()
+        if not symm_mem.is_nvshmem_available():
+            self.skipTest("rocSHMEM is not available")
+        self.enterContext(
+            mock.patch.dict(
+                os.environ, {"TORCH_SYMM_MEM_ENABLE_ROCSHMEM_ASYNC_TP": "1"}
+            )
+        )
+        # Distributed test workers persist across cases. Each case warms its
+        # own workspace generations.
+        self.enterContext(mock.patch.object(_rocshmem_async_tp, "_workspaces", {}))
+        # Drop cyclic mock call histories while the cache still owns every
+        # generation. rocshmem_free is collective, not safe from later GC.
+        self.addCleanup(gc.collect)
+        with _rocshmem_async_tp._workspace(
+            torch.empty(1, device=self.device), 16, dist.group.WORLD.group_name
+        ) as work:
+            if work is None or not torch.ops.symm_mem._rocshmem_async_tp_push_available(
+                work[0]
+            ):
+                self.skipTest("rocSHMEM AsyncTP needs direct IPC peers")
+
+    def _all_gather_rows(self, x: torch.Tensor) -> torch.Tensor:
+        full = x.new_empty((x.shape[0] * self.world_size, *x.shape[1:]))
+        dist.all_gather_into_tensor(full, x.contiguous())
+        return full
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_no_rocm_async_mm
+    @skip_if_lt_x_gpu(2)
+    @parametrize("capture_one", [False, True])
+    def test_rocshmem_async_tp_reclaim_growth(self, capture_one: bool) -> None:
+        from torch.distributed._symmetric_memory._rocshmem_async_tp import _workspace
+
+        self._init_rocshmem_async_tp()
+        ops = torch.ops.symm_mem
+        name = dist.group.WORLD.group_name
+        a = torch.full(
+            (256, 64), self.rank + 1, device=self.device, dtype=torch.bfloat16
+        )
+        b = torch.eye(64, device=self.device, dtype=a.dtype)
+        required = a.nbytes * self.world_size
+
+        def fused():
+            return ops.fused_all_gather_matmul(a, [b], 0, name)
+
+        fused()
+        with _workspace(a, required, name) as work:
+            old = work[0]
+        # Keep an asymmetric host alias to catch any reclaim that depends
+        # on Python decref/GC rather than the collective grow call.
+        view = old.narrow(0, 16, 16) if self.rank == 0 else None
+        graph = None
+        if capture_one and self.rank == 0:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = fused()
+        dist.barrier()
+        with _workspace(a, 2 * required, name) as work:
+            grown = work[0]
+        a.fill_(self.rank + 3)
+        if graph is not None:
+            graph.replay()
+        else:
+            result = fused()
+        gathered, (y,) = result
+        torch.cuda.synchronize()
+        if graph is not None:
+            graph.reset()
+
+        with _workspace(a, required, name) as work:
+            self.assertIs(work[0], old if capture_one else grown)
+        if capture_one:
+            self.assertNotEqual(old.data_ptr(), 0)
+        else:
+            with self.assertRaises(RuntimeError):
+                old.data_ptr()
+            if view is not None:
+                with self.assertRaises(RuntimeError):
+                    view.data_ptr()
+        for rank, (chunk, product) in enumerate(
+            zip(gathered.chunk(self.world_size), y.chunk(self.world_size), strict=True)
+        ):
+            expected = torch.full_like(chunk, rank + 3)
+            self.assertEqual(chunk, expected, rtol=0, atol=0)
+            self.assertEqual(product, expected, rtol=0, atol=0)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_no_rocm_async_mm
+    @skip_if_lt_x_gpu(2)
+    @parametrize("scaled", [False, True])
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        16 << 10,
+    )
+    def test_rocshmem_async_tp_ag_mixed_replay(self, scaled: bool) -> None:
+        from torch.distributed._symmetric_memory._rocshmem_async_tp import _workspace
+
+        self._init_rocshmem_async_tp()
+        if os.getenv("GPU_MAX_HW_QUEUES") == "1":
+            self.skipTest("AG windows require independent eager stream progress")
+        if symm_mem.get_signal_pad_size() // (4 * self.world_size) < 11:
+            self.skipTest("insufficient AG pad channels")
+        group_name = dist.group.WORLD.group_name
+        rows, tile, k = 3 * 256 + 16, 256, 64
+        a = torch.ones(rows, k, device=self.device, dtype=torch.bfloat16)
+        b = torch.eye(k, device=self.device, dtype=torch.bfloat16).t()
+        if scaled:
+            a, b = a.to(e4m3_type), b.to(e4m3_type)
+        scale_a = torch.ones(rows, 1, device=self.device)
+        scale_b = torch.ones(1, k, device=self.device)
+        eager_a, eager_scale = a.clone(), scale_a.clone()
+        scaling, swizzle = ScalingType.RowWise.value, SwizzleType.NO_SWIZZLE.value
+        ops = torch.ops.symm_mem
+
+        def fused(x=a, scale=scale_a):
+            if not scaled:
+                return ops.fused_all_gather_matmul(x, [b], 0, group_name)
+            return ops.fused_all_gather_scaled_matmul(
+                x,
+                [b],
+                scale,
+                scaling,
+                swizzle,
+                [scale_b],
+                scaling,
+                swizzle,
+                0,
+                group_name,
+                [None],
+                [torch.bfloat16],
+                [False],
+            )
+
+        # A previous collective could have warmed only a two-slot
+        # generation. The first graph must not need a full-window warmup.
+        slot_bytes = self.world_size * tile * (k + 4 if scaled else 2 * k)
+        with _workspace(a, 2 * slot_bytes, group_name) as work:
+            self.assertIsNotNone(work)
+            oldest = work[0]
+            self.assertEqual(oldest.numel(), 2 * slot_bytes)
+
+        def checked_route(call):
+            with (
+                mock.patch.object(
+                    ops,
+                    "_rocshmem_async_tp_ag_send_bank",
+                    wraps=ops._rocshmem_async_tp_ag_send_bank,
+                ) as send,
+                mock.patch.object(
+                    ops,
+                    "_rocshmem_async_tp_ag_wait_wave",
+                    wraps=ops._rocshmem_async_tp_ag_wait_wave,
+                ) as wait,
+                mock.patch.object(
+                    ops,
+                    "_rocshmem_async_tp_ag_retire_bank",
+                    wraps=ops._rocshmem_async_tp_ag_retire_bank,
+                ) as retire,
+                mock.patch.object(
+                    ops,
+                    "_rocshmem_async_tp_put_peers",
+                    wraps=ops._rocshmem_async_tp_put_peers,
+                ) as two_slot,
+            ):
+                out = call()
+            two_slot.assert_not_called()
+            self.assertEqual(
+                [x.args[3:] for x in send.call_args_list],
+                [(i * tile, tile, 1, i % 2) for i in range(4)],
+            )
+            self.assertEqual([x.args[-1] for x in wait.call_args_list], [0, 1, 0, 1])
+            self.assertEqual([x.args[-1] for x in retire.call_args_list], [0, 1])
+            for entry in (
+                send.call_args_list + wait.call_args_list + retire.call_args_list
+            ):
+                self.assertIs(entry.args[0], oldest)
+            for spy in (send, wait, retire):
+                spy.reset_mock()
+            return out
+
+        def record():
+            graph = torch.cuda.CUDAGraph()
+
+            def capture():
+                with torch.cuda.graph(graph):
+                    return fused()
+
+            return graph, checked_route(capture)
+
+        main = torch.cuda.current_stream()
+        streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+        checked_route(fused)  # Warm BLAS without enlarging the two-slot generation.
+        torch.cuda.synchronize()
+        graph, captured = record() if self.rank == 0 else (None, None)
+        dist.barrier()
+
+        def iteration(i, replay):
+            stream = streams[i % len(streams)]
+            stream.wait_stream(main)
+            with torch.cuda.stream(stream):
+                value = self.rank + i + 1
+                x, scale = (a, scale_a) if replay else (eager_a, eager_scale)
+                x.copy_(
+                    torch.full(
+                        a.shape, value, device=self.device, dtype=torch.bfloat16
+                    ).to(a.dtype)
+                )
+                scale.fill_(1 + i / 4 + self.rank / 8)
+                if replay:
+                    graph.replay()
+                    result = captured
+                else:
+                    result = checked_route(lambda: fused(x, scale))
+            main.wait_stream(stream)
+            gathered, (y,) = result
+            for rank in range(self.world_size):
+                expected_a = torch.full((rows, k), rank + i + 1, device=self.device).to(
+                    a.dtype
+                )
+                self.assertEqual(
+                    gathered.chunk(self.world_size)[rank].view(torch.uint8),
+                    expected_a.view(torch.uint8),
+                )
+                value = (rank + i + 1) * (1 + i / 4 + rank / 8 if scaled else 1)
+                expected_y = torch.full_like(y.chunk(self.world_size)[rank], value)
+                self.assertEqual(
+                    y.chunk(self.world_size)[rank], expected_y, rtol=0, atol=0
+                )
+
+        iteration(0, self.rank == 0)
+        with _workspace(a, 4 * slot_bytes, group_name) as work:
+            self.assertIsNotNone(work)
+            self.assertIsNot(work[0], oldest)
+        iteration(1, self.rank == 0)
+        # Peers that had never captured also retained the generation. A
+        # graph recorded after growth must bind the same layout/address.
+        if self.rank != 0:
+            graph, captured = record()
+        dist.barrier()
+        iteration(2, self.rank != 0)
+        iteration(3, True)
+        torch.cuda.synchronize()
+        graph.reset()
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
+    def test_rocshmem_async_tp_ag_send_bank_rejects_invalid(self) -> None:
+        from torch.distributed._symmetric_memory._rocshmem_async_tp import _workspace
+
+        self._init_rocshmem_async_tp()
+        group_name = dist.group.WORLD.group_name
+        a = torch.rand(512, 16, device=self.device, dtype=torch.bfloat16)
+        with _workspace(a, 32, group_name) as work:
+            self.assertIsNotNone(work)
+            buffer, _ = work
+            bank = torch.ops.symm_mem._rocshmem_async_tp_ag_send_bank
+            for bad, start, tile, waves, first_slot in (
+                (buffer, 0, 256, 1, 8),
+                (buffer, a.shape[0] - 1, 1, 2, 0),
+                (buffer.narrow(0, 0, 16), 0, 256, 1, 0),
+                (buffer.narrow(0, 1, 16), 0, 1, 1, 0),
+            ):
+                with self.assertRaises(RuntimeError):
+                    bank(bad, [a], group_name, start, tile, waves, first_slot)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        32 << 10,
+    )
+    def test_rocshmem_async_tp_all_gather_bf16(self) -> None:
+        self._init_rocshmem_async_tp()
+        name = dist.group.WORLD.group_name
+        ops = torch.ops.symm_mem
+        # An odd row count leaves a short final wave.
+        a = torch.rand(513, 64, dtype=torch.bfloat16, device=self.device)
+        other = a.flip(0)
+        bs = [
+            torch.rand(64, 32, dtype=a.dtype, device=self.device),
+            torch.rand(64, 64, dtype=a.dtype, device=self.device).t(),
+        ]
+        full = self._all_gather_rows(a)
+        full_other = self._all_gather_rows(other)
+        ops.fused_all_gather_matmul(a, bs, 0, name)
+        # Exchange on a non-default stream, then on the default one.
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            with torch.cuda.stream(stream):
+                gathered, outputs = ops.fused_all_gather_matmul(a, bs, 0, name)
+            absent, outputs_other = ops.fused_all_gather_matmul(
+                other, bs, 0, name, return_A=False
+            )
+        torch.cuda.current_stream().wait_stream(stream)
+        markers = [e.key for e in prof.events()]
+        self.assertEqual(markers.count("rocshmem_async_tp::all_gather"), 2)
+        # Three waves per call, multiplied where they landed.
+        self.assertEqual(markers.count("rocshmem_async_tp::all_gather_bf16_bmm"), 6)
+        self.assertEqual(markers.count("symm_mem::_rocshmem_async_tp_ag_wait_wave"), 6)
+        self.assertIsNone(absent)
+        self.assertEqual(gathered, full, rtol=0, atol=0)
+        for b, got, got_other in zip(bs, outputs, outputs_other):
+            torch.testing.assert_close(got, full @ b, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(got_other, full_other @ b, rtol=2e-2, atol=2e-2)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="global"):
+            static_a, static_y = ops.fused_all_gather_matmul(a, bs, 0, name)
+        a.copy_(other)
+        graph.replay()
+        self.assertEqual(static_a, full_other, rtol=0, atol=0)
+        for b, out in zip(bs, static_y):
+            torch.testing.assert_close(out, full_other @ b, rtol=2e-2, atol=2e-2)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_no_rocm_async_mm
+    @skip_if_lt_x_gpu(2)
+    @parametrize("scale_mode", ["sharded", "replicated", "scalar"])
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        32 << 10,
+    )
+    def test_rocshmem_async_tp_all_gather_fp8(self, scale_mode: str) -> None:
+        self._init_rocshmem_async_tp()
+        name = dist.group.WORLD.group_name
+        rows, k = 513, 128
+        a = torch.rand(rows, k, device=self.device).to(e4m3_type)
+        other = a.view(torch.uint8).flip(0).view(a.dtype)
+        bs = [torch.rand(n, k, device=self.device).to(a.dtype).t() for n in (64, 80)]
+        full = self._all_gather_rows(a.view(torch.uint8)).view(a.dtype)
+        full_other = self._all_gather_rows(other.view(torch.uint8)).view(a.dtype)
+        if scale_mode == "scalar":
+            scaling = ScalingType.TensorWise.value
+            scale = full_scale = torch.tensor(
+                (self.rank + 1) * 0.125, device=self.device
+            )
+            b_scales = [torch.tensor(0.25, device=self.device) for b in bs]
+        else:
+            scaling = ScalingType.RowWise.value
+            row_scale = torch.rand(rows, 1, device=self.device) + self.rank + 1
+            full_scale = self._all_gather_rows(row_scale)
+            scale = full_scale if scale_mode == "replicated" else row_scale
+            b_scales = [torch.rand(1, b.shape[1], device=self.device) + 1 for b in bs]
+        swizzle = SwizzleType.NO_SWIZZLE.value
+
+        def fused(x):
+            return torch.ops.symm_mem.fused_all_gather_scaled_matmul(
+                x,
+                bs,
+                scale,
+                scaling,
+                swizzle,
+                b_scales,
+                scaling,
+                swizzle,
+                0,
+                name,
+                [None, None],
+                [torch.bfloat16] * 2,
+                [False, False],
+            )
+
+        def reference(x):
+            return [
+                torch._scaled_mm(x, b, full_scale, sb, out_dtype=torch.bfloat16)
+                for b, sb in zip(bs, b_scales)
+            ]
+
+        expected, expected_other = reference(full), reference(full_other)
+        fused(a)
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            with torch.cuda.stream(stream):
+                gathered, outputs = fused(a)
+            gathered_other, outputs_other = fused(other)
+        torch.cuda.current_stream().wait_stream(stream)
+        markers = [e.key for e in prof.events()]
+        self.assertEqual(markers.count("rocshmem_async_tp::all_gather"), 2)
+        self.assertEqual(markers.count("rocshmem_async_tp::all_gather_fp8_direct"), 6)
+        self.assertEqual(gathered.view(torch.uint8), full.view(torch.uint8))
+        self.assertEqual(gathered_other.view(torch.uint8), full_other.view(torch.uint8))
+        for got, want in zip((*outputs, *outputs_other), (*expected, *expected_other)):
+            torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="global"):
+            static_a, static_y = fused(a)
+        a.view(torch.uint8).copy_(other.view(torch.uint8))
+        graph.replay()
+        self.assertEqual(static_a.view(torch.uint8), full_other.view(torch.uint8))
+        for got, want in zip(static_y, expected_other):
+            torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        64 << 10,
+    )
+    def test_rocshmem_async_tp_all_gather_layouts(self) -> None:
+        self._init_rocshmem_async_tp()
+        group_name = dist.group.WORLD.group_name
+        # A non-leading dimension, nonzero storage offset, and an odd row count.
+        storage = torch.rand(514, 2, 64, device=self.device, dtype=torch.bfloat16)
+        shard = storage[1:].movedim(0, 1)
+        Bs = [
+            torch.rand(64, 48, device=self.device, dtype=shard.dtype),
+            torch.rand(64, 64, device=self.device, dtype=shard.dtype).t(),
+        ]
+        shards = [
+            torch.empty_like(shard, memory_format=torch.contiguous_format)
+            for _ in range(self.world_size)
+        ]
+        dist.all_gather(shards, shard.contiguous())
+        reference = torch.cat(shards, dim=1)
+
+        def fused(a):
+            return torch.ops.symm_mem.fused_all_gather_matmul(a, Bs, 1, group_name)
+
+        compiled = torch.compile(fused, fullgraph=True)
+        for fn in (fused, compiled):
+            fn(shard)
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as prof:
+                gathered, actual = fn(shard)
+            self.assertIn(
+                "rocshmem_async_tp::all_gather", {e.key for e in prof.events()}
+            )
+            torch.testing.assert_close(gathered, reference, rtol=0, atol=0)
+            for b, out in zip(Bs, actual):
+                torch.testing.assert_close(out, reference @ b, rtol=2e-2, atol=2e-2)
 
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"

@@ -583,6 +583,20 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
   m.def(
       "_rocshmem_all_to_all_nd(Tensor input, Tensor(a!) out, int scatter_dim, int gather_dim, str group_name) -> ()");
   m.def(
+      "_rocshmem_async_tp_workspace(Tensor like, int size, str group_name) -> Tensor");
+  m.def(
+      "_rocshmem_async_tp_workspace_grow(Tensor like, int size, str group_name, Tensor(a!) previous, bool captured) -> (Tensor, bool)");
+  m.def("_rocshmem_async_tp_barrier(Tensor workspace, str group_name) -> ()");
+  m.def("_rocshmem_async_tp_push_available(Tensor workspace) -> bool");
+  m.def(
+      "_rocshmem_async_tp_put_peers(Tensor(a!) inbox, Tensor src, str group_name) -> ()");
+  m.def(
+      "_rocshmem_async_tp_ag_wait_wave(Tensor workspace, str group_name, int wave) -> ()");
+  m.def(
+      "_rocshmem_async_tp_ag_send_bank(Tensor(a!) workspace, Tensor[] sources, str group_name, int start, int tile, int waves, int first_slot) -> ()");
+  m.def(
+      "_rocshmem_async_tp_ag_retire_bank(Tensor workspace, str group_name, int bank) -> ()");
+  m.def(
       "nvshmem_all_to_all(Tensor input, Tensor(a!) out, str group_name) -> Tensor(a!)");
   m.def(
       "all_to_all_vdev(Tensor input, Tensor(a!) out, Tensor in_splits, Tensor(a!) out_splits_offsets, str group_name) -> ()");

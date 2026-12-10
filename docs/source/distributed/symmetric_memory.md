@@ -81,6 +81,31 @@ schedules that issue few, large transfers:
 rocSHMEM still chooses the transfer engine from its runtime configuration,
 topology, and transfer size.
 
+### rocSHMEM AsyncTP on ROCm
+
+Set `TORCH_SYMM_MEM_ENABLE_ROCSHMEM_ASYNC_TP=1` on all ranks to let
+`fused_all_gather_matmul` and `fused_all_gather_scaled_matmul` exchange data
+through rocSHMEM. This path is opt-in. It applies on
+rocSHMEM builds with the IPC backend when the default process group has 2-8
+ranks with direct GPU peer access, and to exchanges along the leading
+dimension after the operator's own reshaping, so to all-gather along any
+`gather_dim`. Subgroups and block-scaled operands keep the default
+implementation. The
+path uses a private symmetric workspace of at most 512 MiB and does not
+change the selected symmetric memory allocator.
+
+All-gather sends row tiles to all peers ahead of their use, including
+sharded row scales, and runs each tile's GEMM once it has landed. Output
+layouts remain rank ordered. The `rocshmem_async_tp` profiler ranges identify this
+transport, not SDMA engine use.
+
+Run the workload eagerly before CUDA/HIP graph capture to allocate the
+workspace. Captured calls use the same transfer protocol and workspace
+layout as matching eager peers, but order sends before waits on the
+capturing stream. A workspace generation referenced by a graph stays
+allocated on every rank after the workspace grows. Explicitly order
+replays with other executions on the same group.
+
 (symmetric-memory-stream-ordering)=
 ### Stream ordering
 
