@@ -13,16 +13,18 @@ if has_triton():
         group_size: tl.constexpr,
         do_avg: tl.constexpr,
         BLOCK: tl.constexpr,
+        local=None,
+        LOCAL_RANK: tl.constexpr = -1,
     ):
         offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < shard_elems
         acc = tl.zeros((BLOCK,), tl.float32)
         for rank in tl.static_range(0, group_size):
-            vals = tl.load(
-                partials + rank * shard_elems + offsets,
-                mask=mask,
-                other=0.0,
-            )
+            if rank == LOCAL_RANK:
+                ptr = local + offsets
+            else:
+                ptr = partials + rank * shard_elems + offsets
+            vals = tl.load(ptr, mask=mask, other=0.0)
             acc += vals.to(tl.float32)
         if do_avg:
             acc /= group_size

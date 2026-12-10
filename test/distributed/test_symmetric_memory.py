@@ -2434,6 +2434,211 @@ class AsyncTPTest(MultiProcContinuousTest):
             for b, out in zip(Bs, actual):
                 torch.testing.assert_close(out, reference @ b, rtol=2e-2, atol=2e-2)
 
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
+    def test_rocshmem_async_tp_direct_reduce_tile(self) -> None:
+        self._init_process()
+        if not symm_mem.has_triton():
+            self.skipTest("requires Triton")
+        # If the local rank were added last, 2**24 + 1 would round down
+        # before cancellation. The local inbox entry must not be read.
+        partials = torch.empty(3, 61, 17, dtype=torch.bfloat16, device=self.device)
+        partials[0].fill_(2**24)
+        partials[1].fill_(float("nan"))
+        partials[2].fill_(1)
+        local = torch.full_like(partials[1], -(2**24))
+        storage = torch.full((63, 17), -17, dtype=partials.dtype, device=self.device)
+        target = storage.narrow(0, 1, 61)
+        actual = symm_mem.triton_reduce_partials_first_dim(
+            partials,
+            reduce_op="avg",
+            output_dtype=partials.dtype,
+            group_size=3,
+            local=local,
+            local_rank=1,
+            out=target,
+        )
+        self.assertIs(actual, target)
+        self.assertEqual(target, torch.full_like(target, 1 / 3), rtol=0, atol=0)
+        self.assertEqual(storage[0], torch.full_like(storage[0], -17))
+        self.assertEqual(storage[-1], torch.full_like(storage[-1], -17))
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("reduce_op", ["sum", "avg"])
+    @parametrize("dtype", [torch.bfloat16, torch.float32])
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        16 << 10,
+    )
+    def test_rocshmem_async_tp_reduce_scatter(
+        self, reduce_op: str, dtype: torch.dtype
+    ) -> None:
+        self._init_rocshmem_async_tp()
+        group_name = dist.group.WORLD.group_name
+        rows, k, n = 513, 16, 32
+        row_values = torch.arange(rows * self.world_size, device=self.device) % 13 / 8
+        a = (row_values + self.rank).to(dtype).unsqueeze(1).expand(-1, k).contiguous()
+        b = torch.full((k, n), 1 / k, dtype=a.dtype, device=self.device)
+        expected = row_values.chunk(self.world_size)[self.rank] * self.world_size
+        expected = expected + sum(range(self.world_size))
+        if reduce_op == "avg":
+            expected /= self.world_size
+        expected = expected.to(a.dtype).unsqueeze(1).expand(-1, n)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            actual = torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                a, b, reduce_op, 0, group_name
+            )
+        markers = [e.key for e in prof.events()]
+        self.assertEqual(markers.count("rocshmem_async_tp::reduce_scatter"), 1)
+        self.assertEqual(
+            markers.count("symm_mem::_rocshmem_async_tp_put_peers"),
+            markers.count("symm_mem::_rocshmem_async_tp_barrier") - 1,
+        )
+        # The half-precision reduction reads the local partial in place.
+        self.assertEqual(
+            "rocshmem_async_tp::reduce_scatter_direct_reduce" in markers,
+            dtype == torch.bfloat16 and symm_mem.has_triton(),
+        )
+        self.assertEqual(actual, expected, rtol=0, atol=0)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        64 << 10,
+    )
+    def test_rocshmem_async_tp_reduce_scatter_layouts(self) -> None:
+        self._init_rocshmem_async_tp()
+        group_name = dist.group.WORLD.group_name
+        a = torch.rand(
+            2, 513 * self.world_size, 64, device=self.device, dtype=torch.bfloat16
+        )
+        b = torch.rand(64, 48, device=self.device, dtype=a.dtype)
+
+        def fused(x, dim):
+            return torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                x, b, "sum", dim, group_name
+            )
+
+        # Only a leading scatter dimension is exchanged through rocSHMEM. The
+        # other layouts keep the default implementation.
+        for x, dim, used in ((a.flatten(0, 1), 0, True), (a, 1, False)):
+            expected = x @ b
+            dist.all_reduce(expected)
+            expected = expected.chunk(self.world_size, dim=dim)[self.rank]
+            for fn in (fused, torch.compile(fused, fullgraph=True)):
+                fn(x, dim)
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU]
+                ) as prof:
+                    result = fn(x, dim)
+                self.assertEqual(
+                    "rocshmem_async_tp::reduce_scatter"
+                    in {e.key for e in prof.events()},
+                    used,
+                )
+                torch.testing.assert_close(result, expected, rtol=2e-2, atol=2e-2)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_no_rocm_async_mm
+    @skip_if_lt_x_gpu(2)
+    @parametrize("scale_mode", ["rowwise", "tensorwise"])
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        32 << 10,
+    )
+    def test_rocshmem_async_tp_scaled_reduce_scatter(self, scale_mode: str) -> None:
+        self._init_rocshmem_async_tp()
+        group_name = dist.group.WORLD.group_name
+        rows, k, n = 640 * self.world_size, 128, 64
+        a = torch.rand(rows, k, device=self.device).to(e4m3_type)
+        b = torch.rand(n, k, device=self.device).to(e4m3_type).T
+        if scale_mode == "rowwise":
+            scale_a = torch.rand(rows, 1, device=self.device) + self.rank + 1
+            scale_b = torch.rand(1, n, device=self.device) + 1
+            scaling = ScalingType.RowWise.value
+        else:
+            scale_a = torch.tensor(0.5, device=self.device)
+            scale_b = torch.tensor(0.25, device=self.device)
+            scaling = ScalingType.TensorWise.value
+        swizzle = SwizzleType.NO_SWIZZLE.value
+        partial = torch._scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
+        expected = torch.empty_like(partial.chunk(self.world_size)[self.rank])
+        dist.reduce_scatter_tensor(expected, partial)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            actual = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
+                a,
+                b,
+                scale_a,
+                scaling,
+                swizzle,
+                scale_b,
+                scaling,
+                swizzle,
+                "sum",
+                0,
+                0,
+                group_name,
+                [rows, n],
+                out_dtype=torch.bfloat16,
+            )
+        self.assertIn(
+            "rocshmem_async_tp::reduce_scatter", {e.key for e in prof.events()}
+        )
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @parametrize("return_A", [False, True])
+    @mock.patch(
+        "torch.distributed._symmetric_memory._rocshmem_async_tp._PEER_TILE_BYTES",
+        64 << 10,
+    )
+    def test_rocshmem_async_tp_graph_replay(
+        self, dtype: torch.dtype, return_A: bool
+    ) -> None:
+        self._init_rocshmem_async_tp()
+        group_name = dist.group.WORLD.group_name
+        a = torch.zeros(1025, 64, device=self.device, dtype=dtype)
+        b = torch.eye(64, device=self.device, dtype=dtype)
+
+        def fused(x, weight):
+            gathered, (up,) = torch.ops.symm_mem.fused_all_gather_matmul(
+                x, [weight], 0, group_name, return_A=return_A
+            )
+            return (
+                gathered,
+                torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                    up, weight, "sum", 0, group_name
+                ),
+            )
+
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            fused(a, b)
+        markers = {e.key for e in prof.events()}
+        self.assertIn("rocshmem_async_tp::all_gather", markers)
+        self.assertIn("rocshmem_async_tp::reduce_scatter", markers)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gathered, out = fused(a, b)
+        # A larger eager invocation must not retire the captured generation.
+        fused(a.repeat(1, 4), torch.eye(256, device=self.device, dtype=dtype))
+        for value in (1, 3):
+            a.fill_(value + self.rank)
+            graph.replay()
+            self.assertEqual(out, a * self.world_size)
+            if gathered is not None:
+                for rank, shard in enumerate(gathered.chunk(self.world_size)):
+                    self.assertEqual(shard, torch.full_like(shard, value + rank))
+
     @skipIf(
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
     )

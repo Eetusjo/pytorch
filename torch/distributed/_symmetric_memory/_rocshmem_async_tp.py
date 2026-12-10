@@ -531,3 +531,109 @@ def all_gather_and_consume(
                     work, group_name, rows, tile, slots, send, gather_and_consume
                 )
     return True
+
+
+def push_reduce_scatter(
+    produce: Callable[[int, int, torch.Tensor], None],
+    like: torch.Tensor,
+    n: int,
+    output_dtype: torch.dtype,
+    reduce_op: str,
+    group_name: c10d.GroupName,
+) -> torch.Tensor | None:
+    if output_dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        return None
+    group = _world(like, group_name)
+    if group is None:
+        return None
+    peers, rank = group.size(), group.rank()
+    rows, remainder = divmod(like.shape[0], peers)
+    if not rows or remainder or not n or not like.numel():
+        return None
+    from torch.distributed._symmetric_memory import (
+        _triton_reduce_partials_available,
+        reduce_partials,
+        triton_reduce_partials_first_dim,
+    )
+
+    # The reduction then reads this rank's partial from where it was produced.
+    direct_reduce = _triton_reduce_partials_available(
+        like.device, output_dtype, output_dtype
+    )
+
+    row_bytes = n * output_dtype.itemsize
+    tile, limit = _push_tile_and_limit(
+        rows, _tile_rows(rows, row_bytes), peers, (row_bytes,)
+    )
+    if tile is None:
+        return None
+    slots = min(2, (rows + tile - 1) // tile)
+    slot_bytes = _align(row_bytes * peers * tile)
+    with _workspace(like, slots * slot_bytes, group_name, limit=limit) as work:
+        if work is None or not torch.ops.symm_mem._rocshmem_async_tp_push_available(
+            work[0]
+        ):
+            return None
+        workspace, _ = work
+        put = torch.ops.symm_mem._rocshmem_async_tp_put_peers
+        output = like.new_empty((rows, n), dtype=output_dtype)
+        outgoing = [output.new_empty((peers * tile, n)) for _ in range(slots)]
+
+        def inbox(slot: int, count: int) -> torch.Tensor:
+            return _view(workspace, slot * slot_bytes, output, peers * count).unflatten(
+                0, (peers, count)
+            )
+
+        def produce_tile(slot: int, start: int, count: int) -> None:
+            produce(start, count, outgoing[slot].narrow(0, 0, peers * count))
+
+        def partials(slot: int, count: int) -> torch.Tensor:
+            return (
+                outgoing[slot].narrow(0, 0, peers * count).unflatten(0, (peers, count))
+            )
+
+        def send(slot: int, start: int, count: int) -> None:
+            dst = inbox(slot, count)
+            src = partials(slot, count)
+            if not direct_reduce:
+                dst[rank].copy_(src[rank])
+            put(dst, src, group_name)
+
+        def reduce_tile(slot: int, start: int, count: int) -> None:
+            landed = inbox(slot, count)
+            dst = output.narrow(0, start, count)
+            if direct_reduce:
+                local = partials(slot, count)[rank]
+                reduced = triton_reduce_partials_first_dim(
+                    landed,
+                    reduce_op=reduce_op,
+                    output_dtype=output_dtype,
+                    group_size=peers,
+                    local=local,
+                    local_rank=rank,
+                    out=dst,
+                )
+                if reduced is not None:
+                    return
+                # If an unexpected view is rejected, restore the local
+                # contribution before taking the existing reduction path.
+                landed[rank].copy_(local)
+            dst.copy_(
+                reduce_partials(
+                    landed,
+                    dim=0,
+                    reduce_op=reduce_op,
+                    output_dtype=output_dtype,
+                    group_size=peers,
+                )
+            )
+
+        with torch.profiler.record_function("rocshmem_async_tp::reduce_scatter"):
+            _push_waves(
+                work, group_name, rows, tile, slots, send, reduce_tile, produce_tile
+            )
+    return output

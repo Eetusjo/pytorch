@@ -490,25 +490,59 @@ def reduce_partials(
     raise ValueError("reduce_op must be sum or avg")
 
 
+def _triton_reduce_partials_available(
+    device: torch.device, partial_dtype: torch.dtype, output_dtype: torch.dtype
+) -> bool:
+    return (
+        device.type == "cuda"
+        and partial_dtype in (torch.float16, torch.bfloat16)
+        and output_dtype in (torch.float16, torch.bfloat16)
+        and has_triton()
+    )
+
+
 def triton_reduce_partials_first_dim(
     partials: torch.Tensor,
     *,
     reduce_op: str,
     output_dtype: torch.dtype,
     group_size: int,
+    local: torch.Tensor | None = None,
+    local_rank: int = -1,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     if (
-        partials.device.type != "cuda"
-        or not has_triton()
+        not _triton_reduce_partials_available(
+            partials.device, partials.dtype, output_dtype
+        )
         or not partials.is_contiguous()
         or partials.dim() < 2
         or partials.shape[0] != group_size
-        or output_dtype not in (torch.float16, torch.bfloat16)
-        or partials.dtype not in (torch.float16, torch.bfloat16)
     ):
         return None
 
-    out = partials.new_empty(partials.shape[1:], dtype=output_dtype)
+    if local is None:
+        if local_rank != -1:
+            return None
+    elif (
+        not 0 <= local_rank < group_size
+        or local.shape != partials.shape[1:]
+        or local.device != partials.device
+        or local.dtype != partials.dtype
+        or not local.is_contiguous()
+    ):
+        return None
+
+    if out is None:
+        out = partials.new_empty(partials.shape[1:], dtype=output_dtype)
+    elif (
+        out.shape != partials.shape[1:]
+        or out.device != partials.device
+        or out.dtype != output_dtype
+        or not out.is_contiguous()
+    ):
+        return None
+
     shard_elems = out.numel()
     block = 1024
     import triton
@@ -518,14 +552,15 @@ def triton_reduce_partials_first_dim(
     )
 
     grid = (triton.cdiv(shard_elems, block),)
-    reduce_partials_first_dim_kernel[grid](
-        partials,
-        out,
-        shard_elems,
-        group_size,
-        reduce_op == "avg",
-        BLOCK=block,
-    )
+    kernel = reduce_partials_first_dim_kernel[grid]
+    args = (partials, out, shard_elems, group_size, reduce_op == "avg")
+    if local is None:
+        kernel(*args, BLOCK=block)
+    else:
+        with torch.profiler.record_function(
+            "rocshmem_async_tp::reduce_scatter_direct_reduce"
+        ):
+            kernel(*args, BLOCK=block, local=local, LOCAL_RANK=local_rank)
     return out
 
 
@@ -1840,6 +1875,24 @@ def _fused_matmul_reduce_scatter_impl(
     def chunk_producer(rank: int, out: torch.Tensor) -> None:
         mm_out_op(A_shards[rank], B, **kwargs, out=out)
 
+    def produce_wave(start: int, count: int, out: torch.Tensor) -> None:
+        from ._rocshmem_async_tp import pack_rows
+
+        mm_out_op(pack_rows(x, group.size(), start, count), B, **kwargs, out=out)
+
+    if (
+        _rocshmem_async_tp_enabled()
+        and scatter_dim == 0
+        and A.shape[0] % group.size() == 0
+    ):
+        from ._rocshmem_async_tp import push_reduce_scatter
+
+        pushed = push_reduce_scatter(
+            produce_wave, x, B.shape[1], output_dtype, reduce_op, group_name
+        )
+        if pushed is not None:
+            return pushed.view(*out_shape)
+
     stacked_partials = x.new_empty(x.shape[0], B.shape[1], dtype=output_dtype)
 
     _pipelined_produce_and_all2all(
@@ -2071,6 +2124,46 @@ def _fused_scaled_matmul_reduce_scatter_impl(
     # Computing block-wise matmul along the first dim of A
     def chunk_producer(rank: int, out: torch.Tensor) -> None:
         mm_out_op(A_shards[rank], B, scale_a=A_scale_shards[rank], **kwargs, out=out)
+
+    def produce_wave(start: int, count: int, out: torch.Tensor) -> None:
+        from ._rocshmem_async_tp import pack_rows
+
+        peers = group.size()
+        scale = (
+            pack_rows(A_scale, peers, start, count)
+            if scaling_type_a == ScalingType.RowWise
+            else A_scale
+        )
+        mm_out_op(
+            pack_rows(A_2D_with_scatter_dim_0, peers, start, count),
+            B,
+            scale_a=scale,
+            **kwargs,
+            out=out,
+        )
+
+    if (
+        _rocshmem_async_tp_enabled()
+        and scaling_type_a.value in _ROCSHMEM_ASYNC_TP_SCALINGS
+        and all(b in _ROCSHMEM_ASYNC_TP_SCALINGS for b in kwargs.get("recipe_b", ()))
+        and orig_scatter_dim == scatter_dim_after_maybe_reshape == 0
+        and A.ndim > 1
+        and A.shape[0] % group.size() == 0
+        and output_shape[0] % group.size() == 0
+    ):
+        from ._rocshmem_async_tp import push_reduce_scatter
+
+        pushed = push_reduce_scatter(
+            produce_wave,
+            A_2D_with_scatter_dim_0,
+            B.shape[1],
+            output_dtype,
+            reduce_op,
+            group_name,
+        )
+        if pushed is not None:
+            output_shape[0] //= group.size()
+            return pushed.view(*output_shape)
 
     # Stacked partials will be the 2D outputs of the pipelined scaled mm, and will
     # have the shape (A_with_scatter_dim_0_tensor.shape[0], B.shape[1]) to align with the formula:
