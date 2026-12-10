@@ -40,6 +40,9 @@ class AllocatorMap {
       c10::DeviceType device_type,
       c10::intrusive_ptr<SymmetricMemoryAllocator> allocator) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Keep the startup backend available by name after the active backend
+    // changes. Internal transports can need both allocators at once.
+    avail_map_[allocator->name()] = allocator;
     map_[device_type] = std::move(allocator);
   }
 
@@ -95,6 +98,17 @@ class AllocatorMap {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = map_.find(device_type);
     return it != map_.end();
+  }
+
+  c10::intrusive_ptr<SymmetricMemoryAllocator> get_allocator_by_name(
+      const std::string& name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = avail_map_.find(name);
+    TORCH_CHECK(
+        it != avail_map_.end(),
+        "SymmetricMemory does not find allocation backend ",
+        name);
+    return it->second;
   }
 
   ~AllocatorMap() {
@@ -227,6 +241,11 @@ bool has_allocator(c10::DeviceType device_type) {
 c10::intrusive_ptr<SymmetricMemoryAllocator> get_allocator(
     c10::DeviceType device_type) {
   return AllocatorMap::get().get_allocator(device_type);
+}
+
+c10::intrusive_ptr<SymmetricMemoryAllocator> get_allocator_by_name(
+    const std::string& name) {
+  return AllocatorMap::get().get_allocator_by_name(name);
 }
 
 void set_group_info(
