@@ -2594,6 +2594,55 @@ class AsyncTPTest(MultiProcContinuousTest):
 
     @skipUnless(TEST_WITH_ROCM, "requires ROCm")
     @skip_if_lt_x_gpu(2)
+    @parametrize("op", ["all_gather", "reduce_scatter"])
+    def test_rocshmem_async_tp_graph_replays_new_inputs(self, op: str) -> None:
+        # Each completion cell is written once per replay with a seq fixed at
+        # capture, so a replay must not match the value the previous one left.
+        self._init_rocshmem_async_tp()
+        group_name = dist.group.WORLD.group_name
+        # The transferred tiles must be large enough to still be in flight when
+        # a stale cell is matched. The reduce-scatter sums small integers
+        # (exact in bf16) so that summation order does not matter.
+        k, n = (4096, 1024) if op == "all_gather" else (16, 4096)
+        a = torch.empty(4096, k, device=self.device, dtype=torch.bfloat16)
+        b = torch.randint(0, 2, (k, n), device=self.device).bfloat16()
+
+        def refill() -> None:
+            if op == "all_gather":
+                a.normal_()
+            else:
+                a.copy_(torch.randint_like(a, 0, 2))
+
+        if op == "all_gather":
+
+            def fused(fallback: bool = False) -> torch.Tensor:
+                if fallback:
+                    impl = symm_mem._fused_all_gather_matmul_fallback
+                else:
+                    impl = torch.ops.symm_mem.fused_all_gather_matmul
+                return impl(a, [b], 0, group_name)[1][0]
+
+        else:
+
+            def fused(fallback: bool = False) -> torch.Tensor:
+                if fallback:
+                    impl = symm_mem._fused_matmul_reduce_scatter_fallback
+                else:
+                    impl = torch.ops.symm_mem.fused_matmul_reduce_scatter
+                return impl(a, b, "sum", 0, group_name)
+
+        refill()
+        fused()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = fused()
+        for _ in range(3):
+            refill()
+            graph.replay()
+            torch.testing.assert_close(out, fused(fallback=True), rtol=2e-2, atol=2e-2)
+
+    @skipUnless(TEST_WITH_ROCM, "requires ROCm")
+    @skip_if_lt_x_gpu(2)
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     @parametrize("return_A", [False, True])
     @mock.patch(
