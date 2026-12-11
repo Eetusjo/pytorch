@@ -227,7 +227,7 @@ __global__ void rocshmem_async_tp_wait_done_kernel(
     AsyncTPDone done) {
   if (threadIdx.x == 0) {
     const int peer = (rank + 1 + blockIdx.x) % world_size;
-    const auto* cell = reinterpret_cast<const uint32_t*>(
+    auto* cell = reinterpret_cast<uint32_t*>(
         done.peer[peer] +
         (kAsyncTPDoneRSSlot * world_size + rank) * kAsyncTPDoneCell);
     while (__hip_atomic_load(cell, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) !=
@@ -236,6 +236,10 @@ __global__ void rocshmem_async_tp_wait_done_kernel(
       __builtin_amdgcn_s_sleep(8);
 #endif
     }
+    // A graph replays the same seq. Clear the cell so a replay cannot match
+    // the value left by the previous one. The next write to it is issued
+    // after this kernel.
+    __hip_atomic_store(cell, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   }
 }
 
@@ -341,7 +345,7 @@ __global__ void rocshmem_async_tp_ag_publish_kernel(
   const int peer = (rank + 1 + blockIdx.x) % peers;
   for (int wave = 0; wave < waves; ++wave) {
     const int slot = first_slot + wave;
-    const auto* cell = reinterpret_cast<const uint32_t*>(
+    auto* cell = reinterpret_cast<uint32_t*>(
         done.peer[peer] + (slot * peers + rank) * kAsyncTPDoneCell);
     while (__hip_atomic_load(cell, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) !=
            done.seq) {
@@ -349,6 +353,8 @@ __global__ void rocshmem_async_tp_ag_publish_kernel(
       __builtin_amdgcn_s_sleep(8);
 #endif
     }
+    // See rocshmem_async_tp_wait_done_kernel.
+    __hip_atomic_store(cell, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     async_tp_symm::cas<std::memory_order_release>(
         pads[peer] + (slot + 1) * peers + rank, 0, 1);
   }

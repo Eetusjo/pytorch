@@ -955,7 +955,11 @@ def _fused_all_gather_matmul_impl(
         # The direct consumers multiply the landed tiles in place, one batch
         # entry per source rank, instead of first packing them rank-major.
         def consume_direct_bf16(
-            landed: list[torch.Tensor], start: int, count: int, out: list[torch.Tensor]
+            landed: list[torch.Tensor],
+            first: int,
+            start: int,
+            count: int,
+            out: list[torch.Tensor],
         ) -> None:
             a = landed[0]
             with torch.profiler.record_function(
@@ -965,14 +969,20 @@ def _fused_all_gather_matmul_impl(
                     torch.bmm(a, b.expand(a.shape[0], -1, -1), out=dst)
 
         def consume_direct_fp8(
-            landed: list[torch.Tensor], start: int, count: int, out: list[torch.Tensor]
+            landed: list[torch.Tensor],
+            first: int,
+            start: int,
+            count: int,
+            out: list[torch.Tensor],
         ) -> None:
             batch = landed[0]
             if scale_mode == _ScaleMode.ROW_WISE_SHARDED:
                 row_scales = landed[1]
             elif replicated_scale is not None:
-                row_scales = replicated_scale.unflatten(0, (batch.shape[0], -1)).narrow(
-                    1, start, count
+                row_scales = (
+                    replicated_scale.unflatten(0, (group.size(), -1))
+                    .narrow(0, first, batch.shape[0])
+                    .narrow(1, start, count)
                 )
             else:
                 row_scales = None
@@ -1020,6 +1030,10 @@ def _fused_all_gather_matmul_impl(
             outputs,
             group_name,
             consume_direct=consume_direct,
+            # The FP8 consumer multiplies each sender's rows separately, so
+            # skipping this rank's rows in every wave costs nothing; one
+            # batched bf16 GEMM over fewer senders runs slower.
+            local_first=consume_direct is consume_direct_fp8,
         ):
             return (
                 unflatten(A_flat) if A_flat is not None else None,
