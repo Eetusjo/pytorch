@@ -234,6 +234,7 @@ def _push_waves(
     send: Callable[[int, int, int], None],
     consume: Callable[[int, int, int], None],
     produce: Callable[[int, int, int], None] | None = None,
+    prologue: Callable[[], None] | None = None,
 ) -> None:
     workspace, comm = work
     compute = torch.cuda.current_stream()
@@ -259,6 +260,8 @@ def _push_waves(
             barrier(workspace, group_name)
             ready = comm.record_event()
 
+        if prologue is not None and wave == 0:
+            prologue()
         if produce is not None and start + tile < rows:
             # The previous PUT from this outgoing slot completed before the
             # preceding consume, including any local reads on compute.
@@ -315,7 +318,7 @@ def _push_ag_rolling(
     slots: int,
     consume_ready: Callable[[int, int, int], None],
     *,
-    serial: bool = False,
+    prologue: Callable[[], None] | None = None,
 ) -> None:
     # The slots form two banks. While one bank is consumed, the other is
     # already in flight; a bank is reissued once its readers retire it.
@@ -341,20 +344,8 @@ def _push_ag_rolling(
                 offsets[bank] + wave, wave_start, min(tile, rows - wave_start)
             )
 
-    if serial:
-        # A replay need not preissue the next bank. All ranks send a bank
-        # before consuming it, and its reuse retires only that bank's older
-        # readers. Eager peers may still preissue on their comm streams.
-        for bank, start, waves in banks():
-            if start >= slots * tile:
-                ops._rocshmem_async_tp_ag_retire_bank(workspace, group_name, bank)
-            ops._rocshmem_async_tp_ag_send_bank(
-                workspace, shard, group_name, start, tile, waves, offsets[bank]
-            )
-            consume_bank(bank, start, waves)
-        ops._rocshmem_async_tp_barrier(workspace, group_name)
-        return
-
+    # A captured call keeps both streams, so a replay overlaps transfers with
+    # the GEMMs as an eager call does.
     comm.wait_stream(compute)
     # Serialize with retirement of preceding calls, not with this call's
     # sends. In particular this orders flag reuse across caller streams.
@@ -375,6 +366,8 @@ def _push_ag_rolling(
     schedule = banks()
     current: tuple[int, int, int] | None = next(schedule)
     issue(*current)
+    if prologue is not None:
+        prologue()
     while current is not None:
         upcoming = next(schedule, None)
         if upcoming is not None:
@@ -400,14 +393,18 @@ def all_gather_and_consume(
     group_name: c10d.GroupName,
     *,
     consume_direct: (
-        Callable[[list[torch.Tensor], int, int, list[torch.Tensor]], None] | None
+        Callable[[list[torch.Tensor], int, int, int, list[torch.Tensor]], None] | None
     ) = None,
+    local_first: bool = False,
 ) -> bool:
     """Push row tiles of ``shard`` to every peer and consume them as they land.
 
     ``consume(packed, start, count, out)`` takes rank-major packed rows.
-    ``consume_direct(landed, start, count, out)`` instead takes the
-    ``[peers, count, ...]`` views of the inbox and of ``outputs``.
+    ``consume_direct(landed, first, start, count, out)`` instead takes
+    ``[senders, count, ...]`` views of the inbox and of ``outputs`` for the
+    consecutive senders from rank ``first``. With ``local_first`` it is
+    given this rank's own rows first, all at once, while the first wave is in
+    flight, and then the peers' rows of each wave.
     """
     group = _world(shard[0], group_name)
     if group is None:
@@ -474,6 +471,10 @@ def all_gather_and_consume(
                 for offset, x in zip(offsets, shard)
             ]
 
+        # The local rows need no transfer.
+        local_first = local_first and consume_direct is not None
+        senders = [(0, rank), (rank + 1, peers)] if local_first else [(0, peers)]
+
         def copy_self(slot: int, start: int, count: int) -> None:
             for x, dst in zip(shard, inboxes(slot, count)):
                 dst[rank].copy_(x.narrow(0, start, count))
@@ -481,18 +482,25 @@ def all_gather_and_consume(
         def send(slot: int, start: int, count: int) -> None:
             for x, dst in zip(shard, inboxes(slot, count)):
                 src = x.narrow(0, start, count)
-                dst[rank].copy_(src)
+                if not local_first:
+                    dst[rank].copy_(src)
                 put(dst, src, group_name)
+
+        def consume_local() -> None:
+            mine = [y.narrow(0, rank * rows, rows).unsqueeze(0) for y in outputs]
+            consume_direct([x.unsqueeze(0) for x in shard], rank, 0, rows, mine)
+            for x, y in zip(shard, ag_out):
+                if y is not None:
+                    y.narrow(0, rank * rows, rows).copy_(x)
 
         def gather_and_consume(slot: int, start: int, count: int) -> None:
             landed = inboxes(slot, count)
             if consume_direct is not None:
-                consume_direct(
-                    landed,
-                    start,
-                    count,
-                    [_row_slice(y, peers, start, count) for y in outputs],
-                )
+                out = [_row_slice(y, peers, start, count) for y in outputs]
+                for lo, hi in senders:
+                    if lo < hi:
+                        batch = [t[lo:hi] for t in landed]
+                        consume_direct(batch, lo, start, count, [y[lo:hi] for y in out])
             else:
                 wave_out = [y.narrow(0, 0, peers * count) for y in products]
                 consume([t.flatten(0, 1) for t in landed], start, count, wave_out)
@@ -503,10 +511,12 @@ def all_gather_and_consume(
                         )
             for t, y in zip(landed, ag_out):
                 if y is not None:
-                    _row_slice(y, peers, start, count).copy_(t)
+                    for lo, hi in senders:
+                        _row_slice(y, peers, start, count)[lo:hi].copy_(t[lo:hi])
 
         def consume_ready(slot: int, start: int, count: int) -> None:
-            copy_self(slot, start, count)
+            if not local_first:
+                copy_self(slot, start, count)
             torch.ops.symm_mem._rocshmem_async_tp_ag_wait_wave(
                 workspace, group_name, slot
             )
@@ -514,8 +524,6 @@ def all_gather_and_consume(
 
         with torch.profiler.record_function("rocshmem_async_tp::all_gather"):
             if window > 1:
-                with torch.cuda.device(shard[0].device):
-                    capturing = torch.cuda.is_current_stream_capturing()
                 _push_ag_rolling(
                     work,
                     shard,
@@ -524,11 +532,18 @@ def all_gather_and_consume(
                     tile,
                     window,
                     consume_ready,
-                    serial=capturing,
+                    prologue=consume_local if local_first else None,
                 )
             else:
                 _push_waves(
-                    work, group_name, rows, tile, slots, send, gather_and_consume
+                    work,
+                    group_name,
+                    rows,
+                    tile,
+                    slots,
+                    send,
+                    gather_and_consume,
+                    prologue=consume_local if local_first else None,
                 )
     return True
 
