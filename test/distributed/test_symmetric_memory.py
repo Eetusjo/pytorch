@@ -2379,7 +2379,13 @@ class AsyncTPTest(MultiProcContinuousTest):
         torch.cuda.current_stream().wait_stream(stream)
         markers = [e.key for e in prof.events()]
         self.assertEqual(markers.count("rocshmem_async_tp::all_gather"), 2)
-        self.assertEqual(markers.count("rocshmem_async_tp::all_gather_fp8_direct"), 6)
+        # Per call: this rank's rows, then the peers' rows of each of 3 waves
+        # (the senders before and after this rank).
+        ranges = 1 if self.rank in (0, self.world_size - 1) else 2
+        self.assertEqual(
+            markers.count("rocshmem_async_tp::all_gather_fp8_direct"),
+            2 * (1 + 3 * ranges),
+        )
         self.assertEqual(gathered.view(torch.uint8), full.view(torch.uint8))
         self.assertEqual(gathered_other.view(torch.uint8), full_other.view(torch.uint8))
         for got, want in zip((*outputs, *outputs_other), (*expected, *expected_other)):
