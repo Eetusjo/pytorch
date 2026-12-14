@@ -314,8 +314,6 @@ def _push_ag_rolling(
     tile: int,
     slots: int,
     consume_ready: Callable[[int, int, int], None],
-    *,
-    serial: bool = False,
 ) -> None:
     # The slots form two banks. While one bank is consumed, the other is
     # already in flight; a bank is reissued once its readers retire it.
@@ -341,20 +339,8 @@ def _push_ag_rolling(
                 offsets[bank] + wave, wave_start, min(tile, rows - wave_start)
             )
 
-    if serial:
-        # A replay need not preissue the next bank. All ranks send a bank
-        # before consuming it, and its reuse retires only that bank's older
-        # readers. Eager peers may still preissue on their comm streams.
-        for bank, start, waves in banks():
-            if start >= slots * tile:
-                ops._rocshmem_async_tp_ag_retire_bank(workspace, group_name, bank)
-            ops._rocshmem_async_tp_ag_send_bank(
-                workspace, shard, group_name, start, tile, waves, offsets[bank]
-            )
-            consume_bank(bank, start, waves)
-        ops._rocshmem_async_tp_barrier(workspace, group_name)
-        return
-
+    # A captured call keeps both streams, so a replay overlaps transfers with
+    # the GEMMs as an eager call does.
     comm.wait_stream(compute)
     # Serialize with retirement of preceding calls, not with this call's
     # sends. In particular this orders flag reuse across caller streams.
@@ -514,17 +500,8 @@ def all_gather_and_consume(
 
         with torch.profiler.record_function("rocshmem_async_tp::all_gather"):
             if window > 1:
-                with torch.cuda.device(shard[0].device):
-                    capturing = torch.cuda.is_current_stream_capturing()
                 _push_ag_rolling(
-                    work,
-                    shard,
-                    group_name,
-                    rows,
-                    tile,
-                    window,
-                    consume_ready,
-                    serial=capturing,
+                    work, shard, group_name, rows, tile, window, consume_ready
                 )
             else:
                 _push_waves(
