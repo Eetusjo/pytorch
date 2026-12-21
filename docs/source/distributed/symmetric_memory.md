@@ -66,8 +66,11 @@ group once before capturing it in a CUDA/HIP graph, so that its
 synchronization state exists.
 
 On an SDMA-capable rocSHMEM build, `ROCSHMEM_SDMA_ENABLED=1` selects
-schedules that issue few, large transfers:
+the transfer schedule based on the peer layout:
 
+- When the source or destination shard is strided, GPU threads copy rows
+  directly through rocSHMEM's peer mappings instead of submitting one
+  transfer per row.
 - When each peer's shard is contiguous at both ends, the exchange issues
   one transfer per remote peer.
 - For data already packed by destination, a symmetric input of shape

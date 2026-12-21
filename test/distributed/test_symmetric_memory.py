@@ -3418,8 +3418,8 @@ class RocshmemAllToAllNDTest(MultiProcContinuousTest):
         group = dist.group.WORLD
         p, rows, cols = group.size(), 19, 7
         if scatter_dim and input_3d and out_2d:
-            # Exercise multiple SDMA batches, including nonempty partial batches.
-            rows, cols = 133, 1025
+            # Exercise the row grid-stride loop and a partial vector at the end.
+            rows, cols = 1027, 257
         if input_3d:
             shape = (rows, p, cols) if scatter_dim else (p, rows, cols)
             stride = (shape[1] * (cols + 3) + 2, cols + 3, 1)

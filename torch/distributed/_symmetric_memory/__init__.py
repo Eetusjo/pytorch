@@ -2960,8 +2960,8 @@ def all_to_all_nd(
     The existing rocSHMEM symmetric input allocation lifecycle is collective
     over the default group, but the exchange itself involves only ``group``.
     Warm up the exchange before capturing it in a CUDA graph.
-    With ``ROCSHMEM_SDMA_ENABLED=1`` on an SDMA-enabled build, strided remote
-    reads use the scalar rocSHMEM byte threshold. Contiguous peer tiles can
+    With ``ROCSHMEM_SDMA_ENABLED=1`` on an SDMA-enabled build, GPU threads
+    read strided tiles through rocSHMEM peer mappings. Contiguous peer tiles can
     instead be transferred as a single GET or, for eligible paired symmetric
     buffers, a PUT. The runtime still chooses the transfer engine.
 
