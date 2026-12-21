@@ -156,6 +156,9 @@ C10_EXPORT bool has_allocator(c10::DeviceType device_type);
 C10_EXPORT c10::intrusive_ptr<SymmetricMemoryAllocator> get_allocator(
     c10::DeviceType device_type);
 
+TORCH_API c10::intrusive_ptr<SymmetricMemoryAllocator> get_allocator_by_name(
+    const std::string& name);
+
 // Set a store for rendezvousing symmetric allocations on a group of devices
 // identified by `group_name`. The concept of groups is logical; users can
 // utilize predefined groups (e.g., a group of device identified by a

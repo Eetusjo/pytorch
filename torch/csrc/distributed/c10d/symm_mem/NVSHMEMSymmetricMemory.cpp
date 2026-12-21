@@ -550,6 +550,15 @@ class NVSHMEMSymmetricMemoryAllocator : public SymmetricMemoryAllocator {
       symm_mem = it->second;
     } else {
       // Create a new rendezvous
+#if defined(USE_ROCM)
+      c10::cuda::CUDAGuard device_guard(allocation->device_idx);
+      cudaStreamCaptureStatus status;
+      AT_CUDA_CHECK(
+          cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &status));
+      TORCH_CHECK(
+          status == cudaStreamCaptureStatusNone,
+          "rocSHMEM rendezvous must be warmed up before graph capture");
+#endif
       symm_mem = c10::make_intrusive<NVSHMEMSymmetricMemory>(
           allocation.get(), *group_name);
     }
