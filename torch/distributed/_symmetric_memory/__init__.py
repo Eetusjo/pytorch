@@ -2959,11 +2959,13 @@ def all_to_all_nd(
     rocSHMEM and requires a single-node subgroup with direct GPU peer access.
     The existing rocSHMEM symmetric input allocation lifecycle is collective
     over the default group, but the exchange itself involves only ``group``.
-    Warm up the exchange before capturing it in a CUDA graph.
+    Use matching input layouts and symmetric offsets on all ranks. Warm up
+    the exchange before capturing it in a CUDA graph.
     With ``ROCSHMEM_SDMA_ENABLED=1`` on an SDMA-enabled build, GPU threads
-    read strided tiles through rocSHMEM peer mappings. Contiguous peer tiles can
-    instead be transferred as a single GET or, for eligible paired symmetric
-    buffers, a PUT. The runtime still chooses the transfer engine.
+    read strided and small packed tiles through rocSHMEM peer mappings.
+    Larger contiguous peer tiles can instead be transferred as a single
+    GET or, for eligible paired symmetric buffers, a PUT. The runtime
+    still chooses the transfer engine.
 
     Args:
         input (Tensor): For ``(scatter_dim=1, gather_dim=0)``, 2-D ``[rows, G*local_cols]`` or

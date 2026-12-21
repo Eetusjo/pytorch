@@ -3564,7 +3564,7 @@ class RocshmemAllToAllNDTest(MultiProcContinuousTest):
         self.assertEqual(out_b, ref_b + offsets)
 
     @skip_if_lt_x_gpu(4)
-    @parametrize("cols", [32775, 524288])
+    @parametrize("cols", [32775, 262144, 262145, 524288])
     def test_paired_direction_outputs_and_replay(self, cols):
         self._init_process()
         ranks = [0, 2, 3]
@@ -3578,7 +3578,7 @@ class RocshmemAllToAllNDTest(MultiProcContinuousTest):
             # The paired SDMA exchange publishes each rank's source layout,
             # so the layouts may differ between ranks.
             skew = self.rank if os.environ.get("ROCSHMEM_SDMA_ENABLED") == "1" else 0
-            large = cols == 524288
+            large = cols >= 262144
             start = 3 * cols + 32 + (4 * skew if large else skew)
             stride = cols + (16 + 4 * skew if large else 9 + skew)
             inp = storage.as_strided((p, 1, cols), (stride, cols, 1), start)

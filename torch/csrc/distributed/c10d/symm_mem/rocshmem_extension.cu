@@ -443,6 +443,10 @@ __global__ void rocshmem_strided_get(
 #if defined(USE_SDMA)
 constexpr int kNDGetThreads = 256;
 constexpr int kNDSelfBlocks = 128;
+// Below this size SDMA submission dominates. Limit the number of workgroups
+// per peer so a small copy can run alongside other kernels.
+constexpr size_t kNDMappedTileBytes = 1 << 20;
+constexpr size_t kNDMappedBlocks = 16;
 static_assert(
     (kNDHandshakeMaxPeers - 1) * C10_WARP_SIZE_UPPER_BOUND <= kNDGetThreads);
 
@@ -452,34 +456,12 @@ __device__ void copy_nd_bytes(
     size_t bytes,
     size_t lane,
     size_t lanes) {
-  constexpr auto align = alignof(uint4);
-  const auto dst_addr = reinterpret_cast<uintptr_t>(dst);
-  const auto src_addr = reinterpret_cast<uintptr_t>(src);
-  if ((dst_addr ^ src_addr) % align == 0) {
-    const auto head = (align - dst_addr % align) % align;
-    if (head >= bytes) {
-      for (size_t i = lane; i < bytes; i += lanes) {
-        dst[i] = src[i];
-      }
-      return;
-    }
-    for (size_t i = lane; i < head; i += lanes) {
-      dst[i] = src[i];
-    }
-    dst += head;
-    src += head;
-    bytes -= head;
-    auto* dst_vec = reinterpret_cast<uint4*>(dst);
-    const auto* src_vec = reinterpret_cast<const uint4*>(src);
-    for (size_t i = lane; i < bytes / sizeof(uint4); i += lanes) {
-      dst_vec[i] = src_vec[i];
-    }
-    const auto vector_bytes = bytes - bytes % sizeof(uint4);
-    dst += vector_bytes;
-    src += vector_bytes;
-    bytes -= vector_bytes;
+  // Source and destination views need not have the same alignment.
+  constexpr size_t width = sizeof(uint4);
+  for (size_t i = lane; i < bytes / width; i += lanes) {
+    __builtin_memcpy(dst + i * width, src + i * width, width);
   }
-  for (size_t i = lane; i < bytes; i += lanes) {
+  for (size_t i = bytes / width * width + lane; i < bytes; i += lanes) {
     dst[i] = src[i];
   }
 }
@@ -517,7 +499,8 @@ __global__ void rocshmem_packed_nd_handshake(
   }
   const int peer = (rank + 1 + wave) % peers;
   if (publish_descriptor) {
-    static_cast<NDPackedDescriptor*>(descriptors[rank])[peer] = local;
+    // Publish into the receiver's pad so all its copy blocks can read locally.
+    static_cast<NDPackedDescriptor*>(descriptors[peer])[rank] = local;
   }
   symm::put_signal<std::memory_order_release>(signal_pads[peer] + rank);
   symm::wait_signal<std::memory_order_acquire>(signal_pads[rank] + peer);
@@ -554,7 +537,7 @@ __global__ void rocshmem_packed_nd_exchange(
   const int peer = (rank + 1 + blockIdx.x) % peers;
   const int pe = group_to_pe[peer];
   const auto remote =
-      static_cast<const NDPackedDescriptor*>(descriptors[peer])[rank];
+      static_cast<const NDPackedDescriptor*>(descriptors[rank])[peer];
   CUDA_KERNEL_ASSERT(remote.tile_bytes == bytes);
   // Blocking scalar RMA returns after draining its queue (or completing the
   // inline copy). A pair PUTs only when both outputs are symmetric.
@@ -577,14 +560,22 @@ __global__ void rocshmem_packed_nd_exchange(
   }
 }
 
-// A strided tile would require one SDMA submission per row. Read its rows
-// through the group-local mappings, striping wide rows across the z axis.
+// Read small or strided tiles through the group-local mappings, striping
+// wide rows across the z axis. A strided SDMA transfer would submit per row.
 __global__ void rocshmem_mapped_nd_get(
     char* out,
     void** buffers,
     size_t src_offset,
-    StridedGet layout) {
+    StridedGet layout,
+    int rank,
+    void** descriptors) {
   const auto peer = blockIdx.x;
+  if (descriptors && peer != rank) {
+    const auto remote =
+        static_cast<const NDPackedDescriptor*>(descriptors[rank])[peer];
+    CUDA_KERNEL_ASSERT(remote.tile_bytes == layout.row_bytes);
+    src_offset = remote.src_offset + rank * remote.src_stride;
+  }
   const auto* src = static_cast<const char*>(buffers[peer]) + src_offset;
   auto* dst = out + peer * layout.dst_peer_stride;
   for (size_t row = blockIdx.y; row < layout.rows; row += gridDim.y) {
@@ -746,41 +737,47 @@ void rocshmem_all_to_all_nd(
     }
     needs_temp = (same_storage && !out_in_storage) || !disjoint;
   }
-#else
-  constexpr bool paired = false;
 #endif
   auto target = needs_temp ? at::empty_like(out) : out;
   auto* dst = static_cast<char*>(target.mutable_data_ptr());
   const auto* src = static_cast<const char*>(input.const_data_ptr()) +
       rank * shard_stride * element_bytes;
   const auto* group_to_pe = handle->get_rank_to_global_rank_dev();
-  if (!paired) {
-    exchange.barrier();
-  }
+  const auto handshake = [&]([[maybe_unused]] bool ready) {
 #if defined(USE_SDMA)
-  if (sdma && !linear) {
+    if (paired) {
+      rocshmem_packed_nd_handshake<<<1, kNDGetThreads, 0, stream>>>(
+          exchange.handshake_pads(), rank, peers, exchange.descriptor_pads(),
+          local, ready);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+#endif
+    exchange.barrier();
+  };
+  handshake(true);
+#if defined(USE_SDMA)
+  // A rank without a symmetric destination can only pull. With several
+  // peers, parallel mapped reads avoid serializing incoming SDMA GETs.
+  const bool mapped_pull = paired && peers > 2 && local.out_offset == kNDNoOutput;
+  if (sdma && (!linear || mapped_pull ||
+               (rows == 1 && row_bytes <= kNDMappedTileBytes))) {
     const auto offset = handle->get_offset() +
         (src - static_cast<const char*>(input.storage().data_ptr().get()));
+    const size_t blocks = rows == 1 ? kNDMappedBlocks : kNDSelfBlocks;
     const auto stripes = std::min(
         at::ceil_div(row_bytes, kNDGetThreads * sizeof(uint4)),
-        at::ceil_div(size_t{kNDSelfBlocks}, layout.rows));
+        at::ceil_div(blocks, layout.rows));
     const dim3 grid(peers, std::min<size_t>(layout.rows, 1024), stripes);
     rocshmem_mapped_nd_get<<<grid, kNDGetThreads, 0, stream>>>(
-        dst, handle->get_buffer_ptrs_dev(), offset, layout);
+        dst, handle->get_buffer_ptrs_dev(), offset, layout, rank,
+        paired ? exchange.descriptor_pads() : nullptr);
   } else if (sdma) {
     const int self_blocks = std::min<size_t>(
         kNDSelfBlocks,
         at::ceil_div(layout.rows * row_bytes, size_t{4096}));
     const auto blocks = peers - 1 + self_blocks;
     if (paired) {
-      auto* signal_pads = exchange.handshake_pads();
-      const auto handshake = [&](bool publish_descriptor) {
-        rocshmem_packed_nd_handshake<<<1, kNDGetThreads, 0, stream>>>(
-            signal_pads, rank, peers, exchange.descriptor_pads(), local,
-            publish_descriptor);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-      };
-      handshake(true);
       // Only one lane issues each blocking RMA. Keep its workgroup small
       // so the transfer can start alongside a compute kernel.
       rocshmem_packed_nd_exchange<<<
@@ -796,8 +793,6 @@ void rocshmem_all_to_all_nd(
           allocation_bytes,
           exchange.descriptor_pads(),
           local);
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      handshake(false);
     } else {
       rocshmem_sdma_nd_get<<<blocks, kNDGetThreads, 0, stream>>>(
           dst, src, group_to_pe, rank, peers, layout);
@@ -810,9 +805,7 @@ void rocshmem_all_to_all_nd(
         dst, src, group_to_pe, rank, layout);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (!paired) {
-    exchange.barrier();
-  }
+  handshake(false);
   if (!target.is_same(out)) {
     out.copy_(target);
   }

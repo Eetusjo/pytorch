@@ -63,23 +63,25 @@ symmetric allocator. The process group must be a single-node group whose
 GPUs can access one another directly. It may be a subgroup: the exchange
 does not involve ranks outside the group. Run the exchange eagerly on the
 group once before capturing it in a CUDA/HIP graph, so that its
-synchronization state exists.
+synchronization state exists. Use matching input shapes, strides, and
+offsets within the symmetric allocation across ranks. The paired IPC
+schedule below also supports different input offsets and peer strides.
 
 On an SDMA-capable rocSHMEM build, `ROCSHMEM_SDMA_ENABLED=1` selects
 the transfer schedule based on the peer layout:
 
-- When the source or destination shard is strided, GPU threads copy rows
-  directly through rocSHMEM's peer mappings instead of submitting one
-  transfer per row.
-- When each peer's shard is contiguous at both ends, the exchange issues
-  one transfer per remote peer.
+- GPU threads read strided shards and small single-row tiles (up to
+  1 MiB per peer) directly through rocSHMEM peer mappings.
+- For other contiguous shards, the exchange normally issues one rocSHMEM
+  transfer per remote peer.
 - For data already packed by destination, a symmetric input of shape
   `[group_size, 1, tile_elements]` and a contiguous output of shape
   `[1, group_size, tile_elements]` with `(scatter_dim=0, gather_dim=1)`
-  exchange directly between peer pairs on IPC groups of 2-4 ranks. A pair
-  uses PUTs when both outputs are views of the same symmetric allocation
-  as their inputs and do not overlap them, and GETs otherwise. Overlapping
-  outputs go through a temporary.
+  exchange directly between peer pairs on IPC groups of 2-4 ranks. Above
+  the small-tile cutoff, a pair uses PUTs when both outputs are disjoint
+  views of their respective input allocations. Otherwise each rank pulls
+  its data. In groups of 3 or 4, ranks without an eligible output use
+  mapped reads instead of GETs. Overlapping outputs go through a temporary.
 
 rocSHMEM still chooses the transfer engine from its runtime configuration,
 topology, and transfer size.
