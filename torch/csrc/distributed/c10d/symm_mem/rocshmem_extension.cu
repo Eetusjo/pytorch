@@ -233,9 +233,12 @@ namespace {
 namespace symm = c10d::symmetric_memory;
 using GroupPad = c10::intrusive_ptr<symm::SymmetricMemory>;
 
-struct NDSource {
+constexpr size_t kNDNoOutput = static_cast<size_t>(-1);
+
+struct NDTile {
   size_t offset;
   size_t row_stride;
+  size_t output_offset = kNDNoOutput;
 };
 
 struct RocshmemGroupPads {
@@ -279,7 +282,7 @@ GroupPad rocshmem_group_pad(
       std::all_of(options.begin(), options.end(), [](uint8_t v) { return v; }),
       "rocSHMEM collectives require a subgroup with direct GPU peer access");
   auto allocator = symm::get_allocator_by_name("CUDA");
-  const size_t pad_bytes = peers * sizeof(NDSource);
+  const size_t pad_bytes = peers * sizeof(NDTile);
   auto* ptr = allocator->alloc(pad_bytes, device, group_name);
   auto free = c10::make_scope_exit([&] { allocator->free(ptr); });
   auto pad = allocator->rendezvous(ptr, group_name);
@@ -318,20 +321,31 @@ constexpr size_t kNDRowBlocks = 128;
 constexpr size_t kNDSmallTileBytes = 1 << 20;
 constexpr size_t kNDLinearBlocks = 16;
 
+__device__ void publish_nd_tile(
+    void** descriptors,
+    uint32_t** signals,
+    int rank,
+    int peer,
+    NDTile source,
+    size_t shard_stride) {
+  source.offset += peer * shard_stride;
+  static_cast<NDTile*>(descriptors[peer])[rank] = source;
+  symm::put_signal<std::memory_order_release>(signals[peer] + rank);
+  symm::wait_signal<std::memory_order_acquire>(signals[rank] + peer);
+}
+
 // Publish the exact view for each receiver before it reads our allocation.
 __global__ void rocshmem_nd_ready(
     void** descriptors,
     uint32_t** signals,
     int rank,
     int peers,
-    NDSource source,
+    NDTile source,
     size_t shard_stride) {
   const int peer = threadIdx.x;
   if (peer < peers) {
-    source.offset += peer * shard_stride;
-    static_cast<NDSource*>(descriptors[peer])[rank] = source;
+    publish_nd_tile(descriptors, signals, rank, peer, source, shard_stride);
   }
-  symm::sync_remote_blocks<true, true>(signals, rank, peers);
 }
 
 __device__ void copy_nd_bytes(
@@ -353,13 +367,13 @@ __device__ void copy_nd_bytes(
 __global__ void rocshmem_mapped_nd_get(
     char* out,
     void** buffers,
-    NDSource source,
+    NDTile source,
     StridedGet layout,
     int rank,
     void** descriptors) {
   const auto peer = blockIdx.x;
   if (descriptors) {
-    source = static_cast<const NDSource*>(descriptors[rank])[peer];
+    source = static_cast<const NDTile*>(descriptors[rank])[peer];
   }
   const auto* src = static_cast<const char*>(buffers[peer]) + source.offset;
   auto* dst = out + peer * layout.dst_peer_stride;
@@ -372,6 +386,72 @@ __global__ void rocshmem_mapped_nd_get(
         gridDim.z * blockDim.x);
   }
 }
+
+#if defined(USE_SDMA) && defined(USE_IPC)
+bool use_nd_sdma(int peers, size_t bytes) {
+  // On MI355X the per-peer submission cost dominates smaller transfers.
+  constexpr size_t min_bytes = 16 << 20;
+  static const bool enabled =
+      c10::utils::get_env("ROCSHMEM_SDMA_ENABLED") == "1";
+  if (!enabled || peers < 2 || peers > 4 || bytes < min_bytes) {
+    return false;
+  }
+#if !defined(USE_GDA) && !defined(USE_RO)
+  return true;
+#elif defined(ROCSHMEM_VENDOR_MAJOR_VERSION) && \
+    (ROCSHMEM_VENDOR_MAJOR_VERSION > 3 ||       \
+     (ROCSHMEM_VENDOR_MAJOR_VERSION == 3 && ROCSHMEM_VENDOR_MINOR_VERSION >= 9))
+  return rocshmem_query_backend_type() == BackendType::IPC_BACKEND;
+#else
+  return false;
+#endif
+}
+
+// A pair pushes only when both ends advertised a disjoint destination.
+// Otherwise each receiver pulls, so output placement can vary by rank.
+__global__ void rocshmem_bulk_nd_exchange(
+    char* out,
+    char* base,
+    const char* src,
+    size_t stride,
+    void** descriptors,
+    uint32_t** signals,
+    NDTile source,
+    const int* group_to_pe,
+    int rank,
+    int peers,
+    size_t bytes) {
+  const unsigned remote_blocks = peers - 1;
+  const auto* tiles = static_cast<const NDTile*>(descriptors[rank]);
+  if (blockIdx.x < remote_blocks) {
+    if (threadIdx.x == 0) {
+      const int peer = (rank + 1 + blockIdx.x) % peers;
+      if (peers == 2) {
+        publish_nd_tile(descriptors, signals, rank, peer, source, stride);
+      }
+      const auto remote = tiles[peer];
+      if (source.output_offset != kNDNoOutput &&
+          remote.output_offset != kNDNoOutput) {
+        rocshmem_putmem(
+            base + remote.output_offset + rank * bytes,
+            src + peer * stride,
+            bytes,
+            group_to_pe[peer]);
+      } else {
+        rocshmem_getmem(
+            out + peer * bytes, base + remote.offset, bytes, group_to_pe[peer]);
+      }
+    }
+    return;
+  }
+  copy_nd_bytes(
+      out + rank * bytes,
+      src + rank * stride,
+      bytes,
+      (blockIdx.x - remote_blocks) * blockDim.x + threadIdx.x,
+      (gridDim.x - remote_blocks) * blockDim.x);
+}
+#endif
 
 void rocshmem_all_to_all_nd(
     const at::Tensor& input,
@@ -442,7 +522,7 @@ void rocshmem_all_to_all_nd(
   const auto src = static_cast<const char*>(input.const_data_ptr());
   const auto offset = handle->get_offset() +
       (src - static_cast<const char*>(input.storage().data_ptr().get()));
-  const NDSource source{
+  NDTile source{
       offset,
       (column_scatter || !expanded ? input.stride(0) : input.stride(1)) *
           element_bytes};
@@ -454,6 +534,16 @@ void rocshmem_all_to_all_nd(
   const bool overlap = input.is_alias_of(out) &&
       (begin <= dst ? dst - begin < span : begin - dst < out.nbytes());
   auto target = overlap ? at::empty_like(out) : out;
+  bool inline_ready = false;
+#if defined(USE_SDMA) && defined(USE_IPC)
+  const bool bulk = rows == 1 && use_nd_sdma(peers, row_bytes);
+  // A single remote block can publish and consume the descriptor itself.
+  inline_ready = bulk && peers == 2;
+  const auto base = begin - offset;
+  if (bulk && !overlap && input.is_alias_of(out)) {
+    source.output_offset = dst - base;
+  }
+#endif
   GroupPad pad;
   void** descriptors = nullptr;
   uint32_t** signals = nullptr;
@@ -464,21 +554,45 @@ void rocshmem_all_to_all_nd(
     symm::check_channel(0, peers, symm::get_signal_pad_size());
     descriptors = pad->get_buffer_ptrs_dev();
     signals = reinterpret_cast<uint32_t**>(pad->get_signal_pad_ptrs_dev());
-    rocshmem_nd_ready<<<1, std::max(peers, C10_WARP_SIZE_UPPER_BOUND), 0, stream>>>(
-        descriptors, signals, rank, peers, source, shard_stride * element_bytes);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (!inline_ready) {
+      rocshmem_nd_ready<<<1, std::max(peers, C10_WARP_SIZE_UPPER_BOUND), 0, stream>>>(
+          descriptors, signals, rank, peers, source, shard_stride * element_bytes);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
   }
 
-  const size_t blocks = rows == 1 ? kNDLinearBlocks : kNDRowBlocks;
-  const auto stripes = std::min(
-      at::ceil_div(row_bytes, kNDGetThreads * sizeof(uint4)),
-      at::ceil_div(blocks, layout.rows));
-  const size_t row_blocks =
-      layout.rows * row_bytes > kNDSmallTileBytes ? blocks : 1024;
-  const dim3 grid(peers, std::min(row_blocks, layout.rows), stripes);
-  rocshmem_mapped_nd_get<<<grid, kNDGetThreads, 0, stream>>>(
-      static_cast<char*>(target.mutable_data_ptr()),
-      handle->get_buffer_ptrs_dev(), source, layout, rank, descriptors);
+  auto* result = static_cast<char*>(target.mutable_data_ptr());
+#if defined(USE_SDMA) && defined(USE_IPC)
+  // Multiple incoming GETs serialize. Prefer mapped reads for a multi-peer
+  // receiver that cannot accept PUTs. The local copy runs alongside RMA.
+  if (bulk && (peers == 2 || source.output_offset != kNDNoOutput)) {
+    constexpr int local_blocks = 96;
+    rocshmem_bulk_nd_exchange<<<
+        peers - 1 + local_blocks, C10_WARP_SIZE_UPPER_BOUND, 0, stream>>>(
+        result,
+        reinterpret_cast<char*>(base),
+        src,
+        shard_stride * element_bytes,
+        descriptors,
+        signals,
+        source,
+        handle->get_rank_to_global_rank_dev(),
+        rank,
+        peers,
+        row_bytes);
+  } else
+#endif
+  {
+    const size_t blocks = rows == 1 ? kNDLinearBlocks : kNDRowBlocks;
+    const auto stripes = std::min(
+        at::ceil_div(row_bytes, kNDGetThreads * sizeof(uint4)),
+        at::ceil_div(blocks, layout.rows));
+    const size_t row_blocks =
+        layout.rows * row_bytes > kNDSmallTileBytes ? blocks : 1024;
+    const dim3 grid(peers, std::min(row_blocks, layout.rows), stripes);
+    rocshmem_mapped_nd_get<<<grid, kNDGetThreads, 0, stream>>>(
+        result, handle->get_buffer_ptrs_dev(), source, layout, rank, descriptors);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (pad) {
     // All readers must retire before any rank can overwrite its input.

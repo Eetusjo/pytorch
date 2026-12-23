@@ -2960,6 +2960,8 @@ def all_to_all_nd(
     The existing rocSHMEM symmetric input allocation lifecycle is collective
     over the default group, but the exchange itself involves only ``group``.
     Warm up the exchange before capturing it in a CUDA graph.
+    With ``ROCSHMEM_SDMA_ENABLED=1``, large single-row peer tiles can use
+    bulk rocSHMEM IPC transfers instead of mapped GPU reads.
 
     Args:
         input (Tensor): For ``(scatter_dim=1, gather_dim=0)``, 2-D ``[rows, G*local_cols]`` or

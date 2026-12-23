@@ -3377,7 +3377,13 @@ class RocshmemAllToAllNDTest(MultiProcContinuousTest):
     def _spawn_processes(cls, world_size):
         # Select the allocator before the test worker imports torch.
         if symm_mem.is_nvshmem_available():
-            with mock.patch.dict(os.environ, {"TORCH_SYMMMEM": "NVSHMEM"}):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "TORCH_SYMMMEM": "NVSHMEM",
+                    "ROCSHMEM_SDMA_ENABLED": os.getenv("ROCSHMEM_SDMA_ENABLED", "1"),
+                },
+            ):
                 super()._spawn_processes(world_size)
         else:
             super()._spawn_processes(world_size)
@@ -3556,7 +3562,8 @@ class RocshmemAllToAllNDTest(MultiProcContinuousTest):
         self.assertEqual(out_b, ref_b + offsets)
 
     @skip_if_lt_x_gpu(4)
-    @parametrize("cols", [32775, 262144, 262145, 524288])
+    # Exercise mapped reads and the 16 MiB bulk boundary, including a tail.
+    @parametrize("cols", [32775, (1 << 22) - 1, 1 << 22, (1 << 22) + 1])
     @parametrize("peers", [2, 3])
     def test_packed_direction_outputs_and_replay(self, cols, peers):
         self._init_process()

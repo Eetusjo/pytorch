@@ -70,6 +70,19 @@ storage offsets may differ across ranks. The contiguous output may be an
 ordinary tensor or a view of the input allocation. Overlapping views use
 a temporary until all peers finish reading.
 
+With `ROCSHMEM_SDMA_ENABLED=1` on an SDMA-enabled rocSHMEM IPC build,
+groups of two to four ranks can use bulk transfers for packed tiles of
+at least 16 MiB per peer. For example, use `[group_size, 1, tile_elements]`
+with `(scatter_dim=0, gather_dim=1)` and output `[1, group_size, tile_elements]`.
+When both ends of a pair supply disjoint outputs in their respective input
+allocations, each sends directly to its peer. Otherwise each pulls its
+tile. Receivers with multiple peers and no eligible destination keep using
+mapped reads. The rocSHMEM runtime selects the physical transfer engine.
+
+For column scatter, even a contiguous input can have strided peer tiles.
+If staging into symmetric memory is already necessary, consider packing
+by destination during that copy. Include the copy in performance measurements.
+
 (symmetric-memory-stream-ordering)=
 ### Stream ordering
 
