@@ -316,10 +316,20 @@ struct StridedGet {
 };
 
 constexpr int kNDGetThreads = 256;
-// Bound long-running copies so independent compute can make progress.
-constexpr size_t kNDRowBlocks = 128;
-constexpr size_t kNDSmallTileBytes = 1 << 20;
 constexpr size_t kNDLinearBlocks = 16;
+
+size_t nd_copy_blocks(size_t rows, size_t row_bytes) {
+  if (rows == 1) {
+    return kNDLinearBlocks;
+  }
+  // Target 48 KiB of rows per pass. Bound narrow-row parallelism so
+  // independent compute can still make progress.
+  size_t blocks = 32;
+  while (blocks < 256 && row_bytes < (48 << 10) / blocks) {
+    blocks *= 2;
+  }
+  return blocks;
+}
 
 __device__ void publish_nd_tile(
     void** descriptors,
@@ -393,7 +403,7 @@ bool use_nd_sdma(int peers, size_t bytes) {
   constexpr size_t min_bytes = 16 << 20;
   static const bool enabled =
       c10::utils::get_env("ROCSHMEM_SDMA_ENABLED") == "1";
-  if (!enabled || peers < 2 || peers > 4 || bytes < min_bytes) {
+  if (!enabled || peers < 2 || peers > 8 || bytes < min_bytes) {
     return false;
   }
 #if !defined(USE_GDA) && !defined(USE_RO)
@@ -407,13 +417,18 @@ bool use_nd_sdma(int peers, size_t bytes) {
 #endif
 }
 
-// A pair pushes only when both ends advertised a disjoint destination.
-// Otherwise each receiver pulls, so output placement can vary by rank.
+// With more than two incoming peers, serialized GETs lose to mapped reads.
+// READY has already published every destination in the local descriptor pad.
+constexpr int kNDMaxGetPeers = 3;
+constexpr int kNDBulkThreads = 32;
+constexpr int kNDLocalThreads = 96 * kNDBulkThreads;
+
 __global__ void rocshmem_bulk_nd_exchange(
     char* out,
     char* base,
     const char* src,
     size_t stride,
+    void** buffers,
     void** descriptors,
     uint32_t** signals,
     NDTile source,
@@ -423,6 +438,20 @@ __global__ void rocshmem_bulk_nd_exchange(
     size_t bytes) {
   const unsigned remote_blocks = peers - 1;
   const auto* tiles = static_cast<const NDTile*>(descriptors[rank]);
+  if (peers > kNDMaxGetPeers) {
+    for (int i = 0; i < peers; ++i) {
+      if (tiles[i].output_offset == kNDNoOutput) {
+        const auto peer = blockIdx.x / kNDLinearBlocks;
+        copy_nd_bytes(
+            out + peer * bytes,
+            static_cast<const char*>(buffers[peer]) + tiles[peer].offset,
+            bytes,
+            (blockIdx.x % kNDLinearBlocks) * blockDim.x + threadIdx.x,
+            kNDLinearBlocks * blockDim.x);
+        return;
+      }
+    }
+  }
   if (blockIdx.x < remote_blocks) {
     if (threadIdx.x == 0) {
       const int peer = (rank + 1 + blockIdx.x) % peers;
@@ -444,12 +473,11 @@ __global__ void rocshmem_bulk_nd_exchange(
     }
     return;
   }
-  copy_nd_bytes(
-      out + rank * bytes,
-      src + rank * stride,
-      bytes,
-      (blockIdx.x - remote_blocks) * blockDim.x + threadIdx.x,
-      (gridDim.x - remote_blocks) * blockDim.x);
+  const unsigned lane = (blockIdx.x - remote_blocks) * blockDim.x + threadIdx.x;
+  if (lane < kNDLocalThreads) {
+    copy_nd_bytes(
+        out + rank * bytes, src + rank * stride, bytes, lane, kNDLocalThreads);
+  }
 }
 #endif
 
@@ -563,16 +591,19 @@ void rocshmem_all_to_all_nd(
 
   auto* result = static_cast<char*>(target.mutable_data_ptr());
 #if defined(USE_SDMA) && defined(USE_IPC)
-  // Multiple incoming GETs serialize. Prefer mapped reads for a multi-peer
-  // receiver that cannot accept PUTs. The local copy runs alongside RMA.
-  if (bulk && (peers == 2 || source.output_offset != kNDNoOutput)) {
-    constexpr int local_blocks = 96;
-    rocshmem_bulk_nd_exchange<<<
-        peers - 1 + local_blocks, C10_WARP_SIZE_UPPER_BOUND, 0, stream>>>(
+  // An ineligible rank already knows the group cannot use all PUTs.
+  // Eligible ranks need enough blocks for either outcome of the device check.
+  const bool allow_get = peers <= kNDMaxGetPeers;
+  if (bulk && (allow_get || source.output_offset != kNDNoOutput)) {
+    const int threads = allow_get ? kNDBulkThreads : kNDGetThreads;
+    const auto blocks = allow_get ? peers - 1 + kNDLocalThreads / threads
+                                  : peers * kNDLinearBlocks;
+    rocshmem_bulk_nd_exchange<<<blocks, threads, 0, stream>>>(
         result,
         reinterpret_cast<char*>(base),
         src,
         shard_stride * element_bytes,
+        handle->get_buffer_ptrs_dev(),
         descriptors,
         signals,
         source,
@@ -583,13 +614,11 @@ void rocshmem_all_to_all_nd(
   } else
 #endif
   {
-    const size_t blocks = rows == 1 ? kNDLinearBlocks : kNDRowBlocks;
+    const size_t blocks = nd_copy_blocks(layout.rows, row_bytes);
     const auto stripes = std::min(
         at::ceil_div(row_bytes, kNDGetThreads * sizeof(uint4)),
         at::ceil_div(blocks, layout.rows));
-    const size_t row_blocks =
-        layout.rows * row_bytes > kNDSmallTileBytes ? blocks : 1024;
-    const dim3 grid(peers, std::min(row_blocks, layout.rows), stripes);
+    const dim3 grid(peers, std::min(blocks, layout.rows), stripes);
     rocshmem_mapped_nd_get<<<grid, kNDGetThreads, 0, stream>>>(
         result, handle->get_buffer_ptrs_dev(), source, layout, rank, descriptors);
   }

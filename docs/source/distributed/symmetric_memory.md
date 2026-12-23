@@ -71,13 +71,15 @@ ordinary tensor or a view of the input allocation. Overlapping views use
 a temporary until all peers finish reading.
 
 With `ROCSHMEM_SDMA_ENABLED=1` on an SDMA-enabled rocSHMEM IPC build,
-groups of two to four ranks can use bulk transfers for packed tiles of
+groups of two to eight ranks can use bulk transfers for packed tiles of
 at least 16 MiB per peer. For example, use `[group_size, 1, tile_elements]`
 with `(scatter_dim=0, gather_dim=1)` and output `[1, group_size, tile_elements]`.
-When both ends of a pair supply disjoint outputs in their respective input
-allocations, each sends directly to its peer. Otherwise each pulls its
-tile. Receivers with multiple peers and no eligible destination keep using
-mapped reads. The rocSHMEM runtime selects the physical transfer engine.
+For direct sends, each output must be a view of the corresponding input
+allocation that does not overlap the input. In groups of two or three,
+each pair sends directly if both outputs qualify and otherwise pulls its
+tiles. In groups of four to eight, all ranks must qualify for direct sends;
+otherwise the whole group uses mapped reads. The rocSHMEM runtime selects
+the physical transfer engine.
 
 For column scatter, even a contiguous input can have strided peer tiles.
 If staging into symmetric memory is already necessary, consider packing

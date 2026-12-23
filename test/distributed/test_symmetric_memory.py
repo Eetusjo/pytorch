@@ -3564,24 +3564,26 @@ class RocshmemAllToAllNDTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(4)
     # Exercise mapped reads and the 16 MiB bulk boundary, including a tail.
     @parametrize("cols", [32775, (1 << 22) - 1, 1 << 22, (1 << 22) + 1])
-    @parametrize("peers", [2, 3])
+    @parametrize("peers", [2, 3, 4])
     def test_packed_direction_outputs_and_replay(self, cols, peers):
         self._init_process()
-        ranks = [0, 2, 3][:peers]
+        ranks = [0, 2, 3][:peers] if peers < 4 else list(range(peers))
         group = dist.new_group(ranks)
         # Cross multiple grid-stride iterations of the self copy, with a
         # non-vector-aligned tail for the differently aligned views below.
         p = len(ranks)
-        storage = symm_mem.empty(10 * cols, dtype=torch.int32, device=self.device)
+        storage = symm_mem.empty(
+            (3 * p + 1) * cols, dtype=torch.int32, device=self.device
+        )
         if self.rank in ranks:
             local = ranks.index(self.rank)
             skew = self.rank
             large = cols >= 262144
-            start = 3 * cols + 32 + (4 * skew if large else skew)
+            start = p * cols + 32 + (4 * skew if large else skew)
             stride = cols + (16 + 4 * skew if large else 9 + skew)
             inp = storage.as_strided((p, 1, cols), (stride, cols, 1), start)
             disjoint = storage.narrow(
-                0, 6 * cols + 128 + (4 * self.rank if large else self.rank), p * cols
+                0, 2 * p * cols + 128 + (4 * self.rank if large else self.rank), p * cols
             )
             disjoint = disjoint.view(1, p, cols)
             before_offset = (
